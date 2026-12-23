@@ -1,1 +1,138 @@
-fn main() {}
+//! Developer tool: measures how fast DeepFilterNet3 runs on this computer.
+
+use std::process::ExitCode;
+use std::time::Instant;
+
+use anyhow::{Result, ensure};
+use df::tract::{DfParams, DfTract, RuntimeParams};
+use ndarray::{Array2, ArrayView2};
+
+/// 10 ms of mono sound at 48 kHz, the only frame size the model accepts.
+const FRAME_SIZE: usize = 480;
+const FRAME_MS: f64 = 10.0;
+
+const BENCH_FRAMES: usize = 1000;
+/// The first frames run on cold caches, so they are left out of the numbers.
+const WARMUP_FRAMES: usize = 50;
+
+fn main() -> Result<ExitCode> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["bench"] => bench()?,
+        _ => {
+            eprintln!("Usage: tysha-cli bench");
+            return Ok(ExitCode::from(2));
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn bench() -> Result<()> {
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    println!("profile={profile} frames={BENCH_FRAMES} warmup={WARMUP_FRAMES}");
+
+    // The model normally skips some of its networks when a frame is almost pure
+    // noise or almost clean. These thresholds make it run all of them every time.
+    let default = RuntimeParams::default_with_ch(1);
+    let worst = RuntimeParams::default_with_ch(1).with_thresholds(-100., 100., 100.);
+
+    let frames = noise_frames(BENCH_FRAMES);
+    for (mode, params) in [("default", default), ("worst", worst)] {
+        let stats = summarize(&time_frames(&params, &frames)?[WARMUP_FRAMES..]);
+        println!(
+            "mode={mode} mean_ms={:.3} p99_ms={:.3} max_ms={:.3} rtf={:.3}",
+            stats.mean_ms, stats.p99_ms, stats.max_ms, stats.rtf
+        );
+    }
+    Ok(())
+}
+
+/// Runs every frame through a fresh model and returns the time each one took, in ms.
+fn time_frames(params: &RuntimeParams, frames: &[[f32; FRAME_SIZE]]) -> Result<Vec<f64>> {
+    let mut model = DfTract::new(DfParams::default(), params)?;
+    let mut enhanced = Array2::<f32>::zeros((1, FRAME_SIZE));
+
+    let mut frame_ms = Vec::with_capacity(frames.len());
+    for frame in frames {
+        let noisy = ArrayView2::from_shape((1, FRAME_SIZE), frame)?;
+        let start = Instant::now();
+        model.process(noisy, enhanced.view_mut())?;
+        frame_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        ensure!(
+            enhanced.iter().all(|s| s.is_finite()),
+            "the model returned broken samples"
+        );
+    }
+    Ok(frame_ms)
+}
+
+struct Stats {
+    mean_ms: f64,
+    /// 99 out of 100 frames were at least this fast (nearest-rank percentile).
+    p99_ms: f64,
+    max_ms: f64,
+    /// Real-time factor: the share of real time spent on processing, 1.0 is the limit.
+    rtf: f64,
+}
+
+fn summarize(frame_ms: &[f64]) -> Stats {
+    let mut sorted = frame_ms.to_vec();
+    sorted.sort_by(f64::total_cmp);
+
+    let mean_ms = sorted.iter().sum::<f64>() / sorted.len() as f64;
+    Stats {
+        mean_ms,
+        p99_ms: sorted[(sorted.len() * 99).div_ceil(100) - 1],
+        max_ms: sorted[sorted.len() - 1],
+        rtf: mean_ms / FRAME_MS,
+    }
+}
+
+/// Repeatable noise between -0.1 and 0.1 (xorshift32), the same on every run.
+fn noise_frames(count: usize) -> Vec<[f32; FRAME_SIZE]> {
+    let mut seed = 1u32;
+    let mut next_sample = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        (seed as f32 / u32::MAX as f32 - 0.5) * 0.2
+    };
+    (0..count)
+        .map(|_| std::array::from_fn(|_| next_sample()))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summarize_reports_mean_p99_max_and_rtf() {
+        // Slowest first: the result must not depend on the order of frames.
+        let frame_ms: Vec<f64> = (1..=100).rev().map(f64::from).collect();
+        let stats = summarize(&frame_ms);
+
+        assert_eq!(
+            (stats.mean_ms, stats.p99_ms, stats.max_ms),
+            (50.5, 99.0, 100.0)
+        );
+        assert!((stats.rtf - 5.05).abs() < 1e-9);
+    }
+
+    /// The model skips its networks on silence, which would fake a fast result.
+    #[test]
+    fn noise_frames_are_loud_enough_to_be_processed() {
+        let frames = noise_frames(1000);
+
+        assert_eq!(frames.len(), 1000);
+        for frame in &frames {
+            let power = frame.iter().map(|x| x * x).sum::<f32>() / 480.0;
+            assert!(power > 1e-7);
+            assert!(frame.iter().all(|x| x.abs() <= 0.1));
+        }
+    }
+}

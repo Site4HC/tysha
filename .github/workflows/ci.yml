@@ -33,6 +33,10 @@ jobs:
         run: cargo test --locked
       - name: Build
         run: cargo build --locked --release
+      # Also proves that the model loads in a release build: if it does not, CI fails.
+      # Slow numbers do not fail CI, because its processor is shared and unstable.
+      - name: Speed, size and memory
+        run: ./scripts/measure.ps1
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

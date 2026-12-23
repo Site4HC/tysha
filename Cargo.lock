@@ -1234,6 +1234,7 @@ dependencies = [
 name = "tysha"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "deep_filter",
  "ndarray",
  "tract-core",
