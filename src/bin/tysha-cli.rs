@@ -1,5 +1,5 @@
-//! Developer tool: denoises WAV files and measures how fast DeepFilterNet3 runs on
-//! this computer.
+//! Developer tool: denoises WAV files and measures how fast the denoisers run
+//! on this computer.
 
 use std::fs;
 use std::path::Path;
@@ -7,10 +7,10 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use anyhow::{Result, ensure};
-use df::tract::{DfParams, DfTract, RuntimeParams};
-use ndarray::{Array2, ArrayView2};
+use df::tract::RuntimeParams;
 use tysha::audio::SAMPLE_RATE;
 use tysha::audio::denoiser::{DeepFilter, Denoiser, Rnnoise, WithStrength};
+use tysha::audio::framer::{FRAME_SIZE, Frame};
 use tysha::audio::offline::denoise_all;
 use tysha::audio::wav::{read_mono_48k, write_mono_48k};
 
@@ -18,8 +18,6 @@ const USAGE: &str = "\
 Usage: tysha-cli denoise <in.wav> <out.wav> [--strength 0..100] [--engine df|rnnoise]
        tysha-cli bench";
 
-/// 10 ms of mono sound at 48 kHz, the only frame size the model accepts.
-const FRAME_SIZE: usize = 480;
 const FRAME_MS: f64 = 10.0;
 
 const BENCH_FRAMES: usize = 1000;
@@ -128,37 +126,44 @@ fn bench() -> Result<()> {
     };
     println!("profile={profile} frames={BENCH_FRAMES} warmup={WARMUP_FRAMES}");
 
-    // The model normally skips some of its networks when a frame is almost pure
-    // noise or almost clean. The `worst` thresholds make it run all of them every
-    // time. The bench input is pure noise, so `default` shows the cost of a pause
-    // between words, not of speech.
+    // DeepFilterNet skips some of its networks when a frame is almost pure noise or
+    // almost clean. `work` has the thresholds that Tysha uses, `default` the ones of
+    // the library. With `worst` all networks run on every frame, so the speed target
+    // is checked there. The bench input is pure noise, so the other two show the cost
+    // of a pause between words, not of speech.
     let default = RuntimeParams::default_with_ch(1);
     let worst = RuntimeParams::default_with_ch(1).with_thresholds(-100., 100., 100.);
 
     let frames = noise_frames(BENCH_FRAMES);
-    for (mode, params) in [("default", default), ("worst", worst)] {
-        let stats = summarize(&time_frames(&params, &frames)?[WARMUP_FRAMES..]);
-        println!(
-            "mode={mode} mean_ms={:.3} p99_ms={:.3} max_ms={:.3} rtf={:.3}",
-            stats.mean_ms, stats.p99_ms, stats.max_ms, stats.rtf
-        );
-    }
+    bench_engine(
+        "df mode=default",
+        DeepFilter::with_params(&default)?,
+        &frames,
+    )?;
+    bench_engine("df mode=work", DeepFilter::new()?, &frames)?;
+    bench_engine("df mode=worst", DeepFilter::with_params(&worst)?, &frames)?;
+    bench_engine("rnnoise", Rnnoise::new(), &frames)
+}
+
+fn bench_engine(name: &str, mut denoiser: impl Denoiser, frames: &[Frame]) -> Result<()> {
+    let stats = summarize(&time_frames(&mut denoiser, frames)?[WARMUP_FRAMES..]);
+    println!(
+        "engine={name} mean_ms={:.3} p99_ms={:.3} max_ms={:.3} rtf={:.3}",
+        stats.mean_ms, stats.p99_ms, stats.max_ms, stats.rtf
+    );
     Ok(())
 }
 
-/// Runs every frame through a fresh model and returns the time each one took, in ms.
-fn time_frames(params: &RuntimeParams, frames: &[[f32; FRAME_SIZE]]) -> Result<Vec<f64>> {
-    let mut model = DfTract::new(DfParams::default(), params)?;
-    let mut enhanced = Array2::<f32>::zeros((1, FRAME_SIZE));
-
+/// Returns the time each frame took, in ms.
+fn time_frames(denoiser: &mut dyn Denoiser, frames: &[Frame]) -> Result<Vec<f64>> {
+    let mut denoised = [0.0; FRAME_SIZE];
     let mut frame_ms = Vec::with_capacity(frames.len());
     for frame in frames {
-        let noisy = ArrayView2::from_shape((1, FRAME_SIZE), frame)?;
         let start = Instant::now();
-        model.process(noisy, enhanced.view_mut())?;
+        denoiser.process(frame, &mut denoised)?;
         frame_ms.push(start.elapsed().as_secs_f64() * 1000.0);
         ensure!(
-            enhanced.iter().all(|s| s.is_finite()),
+            denoised.iter().all(|s| s.is_finite()),
             "the model returned broken samples"
         );
     }
@@ -188,7 +193,7 @@ fn summarize(frame_ms: &[f64]) -> Stats {
 }
 
 /// Repeatable noise between -0.1 and 0.1 (xorshift32), the same on every run.
-fn noise_frames(count: usize) -> Vec<[f32; FRAME_SIZE]> {
+fn noise_frames(count: usize) -> Vec<Frame> {
     let mut seed = 1u32;
     let mut next_sample = || {
         seed ^= seed << 13;
