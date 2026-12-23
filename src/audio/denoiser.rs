@@ -76,9 +76,18 @@ pub struct DeepFilter {
 }
 
 impl DeepFilter {
+    /// The model guesses how far the voice is above the noise, in dB, and skips a part
+    /// of its work outside of these limits: below the first one it mutes everything,
+    /// above the other two it changes less or nothing. The defaults of the library
+    /// (-10, 30, 20) mute speech together with loud clicks, so we use the limits from
+    /// the authors' own programs, see ADR-0002.
+    const THRESHOLDS_DB: [f32; 3] = [-15.0, 35.0, 35.0];
+
     /// Loads the model, which takes about half a second.
     pub fn new() -> Result<Self> {
-        Self::with_params(&RuntimeParams::default_with_ch(1))
+        let [mute, clean, almost_clean] = Self::THRESHOLDS_DB;
+        let params = RuntimeParams::default_with_ch(1).with_thresholds(mute, clean, almost_clean);
+        Self::with_params(&params)
     }
 
     pub fn with_params(params: &RuntimeParams) -> Result<Self> {
