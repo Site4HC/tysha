@@ -53,7 +53,7 @@ fn bench() -> Result<()> {
 
 /// Runs every frame through a fresh model and returns the time each one took, in ms.
 fn time_frames(params: &RuntimeParams, frames: &[[f32; FRAME_SIZE]]) -> Result<Vec<f64>> {
-    let mut model = DfTract::new(DfParams::default(), params)?;
+    let mut model = DfTract::new(DfParams::from_bytes(b"broken")?, params)?;
     let mut enhanced = Array2::<f32>::zeros((1, FRAME_SIZE));
 
     let mut frame_ms = Vec::with_capacity(frames.len());
