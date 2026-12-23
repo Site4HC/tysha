@@ -1,5 +1,7 @@
 //! Noise suppressors behind one interface.
 
+use std::collections::VecDeque;
+
 use anyhow::Result;
 use df::tract::{DfParams, DfTract, RuntimeParams};
 use ndarray::{ArrayView2, ArrayViewMut2};
@@ -97,5 +99,66 @@ impl Denoiser for DeepFilter {
         let enhanced = ArrayViewMut2::from_shape((1, FRAME_SIZE), output)?;
         self.model.process(noisy, enhanced)?;
         Ok(())
+    }
+}
+
+/// Limits how much of the noise a denoiser may remove, from 0 (nothing) to 100 (all).
+///
+/// Mixes some of the original sound back in, the same way for every denoiser. The
+/// original is delayed by the latency of the denoiser, otherwise every sound would be
+/// heard twice. That is also why strength 0 is late, and DeepFilterNet's own
+/// `set_atten_lim` is not used: with 0 it returns the sound without any delay.
+pub struct WithStrength {
+    inner: Box<dyn Denoiser>,
+    dry_share: f32,
+    /// The original sound that is waiting for its denoised version.
+    dry: VecDeque<f32>,
+}
+
+impl WithStrength {
+    pub fn new(inner: Box<dyn Denoiser>, strength: u8) -> Self {
+        Self {
+            dry_share: dry_share(strength),
+            dry: vec![0.0; inner.latency()].into(),
+            inner,
+        }
+    }
+}
+
+impl Denoiser for WithStrength {
+    fn latency(&self) -> usize {
+        self.inner.latency()
+    }
+
+    fn process(&mut self, input: &Frame, output: &mut Frame) -> Result<()> {
+        self.inner.process(input, output)?;
+        self.dry.extend(input);
+        for (sample, dry) in output.iter_mut().zip(self.dry.drain(..FRAME_SIZE)) {
+            *sample = dry * self.dry_share + *sample * (1.0 - self.dry_share);
+        }
+        Ok(())
+    }
+}
+
+/// How much of the original sound to keep. Every step of strength lets the noise drop
+/// by 0.4 dB more, and 100 has no limit.
+fn dry_share(strength: u8) -> f32 {
+    if strength >= 100 {
+        return 0.0;
+    }
+    10f32.powf(-0.4 * f32::from(strength) / 20.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dry_share_follows_the_scale() {
+        // 0.4 dB per step: 50 lets the noise drop by 20 dB, 100 has no limit.
+        for (strength, share) in [(0, 1.0), (25, 0.316_228), (50, 0.1), (100, 0.0), (255, 0.0)] {
+            let actual = dry_share(strength);
+            assert!((actual - share).abs() < 1e-6, "{strength}: {actual}");
+        }
     }
 }
