@@ -1,0 +1,20 @@
+[package]
+name = "tysha"
+version = "0.1.0"
+edition = "2024"
+description = "Real-time microphone noise suppression for Windows"
+license = "MIT"
+repository = "https://github.com/Site4HC/tysha"
+default-run = "Tysha"
+
+[[bin]]
+name = "Tysha"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
