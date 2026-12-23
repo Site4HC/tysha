@@ -36,7 +36,9 @@ fn bench() -> Result<()> {
     println!("profile={profile} frames={BENCH_FRAMES} warmup={WARMUP_FRAMES}");
 
     // The model normally skips some of its networks when a frame is almost pure
-    // noise or almost clean. These thresholds make it run all of them every time.
+    // noise or almost clean. The `worst` thresholds make it run all of them every
+    // time. The bench input is pure noise, so `default` shows the cost of a pause
+    // between words, not of speech.
     let default = RuntimeParams::default_with_ch(1);
     let worst = RuntimeParams::default_with_ch(1).with_thresholds(-100., 100., 100.);
 
