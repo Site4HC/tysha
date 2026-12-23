@@ -1,0 +1,5 @@
+/target
+
+# Voice recordings must never reach the public repository.
+*.wav
+!tests/fixtures/**/*.wav
