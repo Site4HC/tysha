@@ -12,9 +12,22 @@ name = "Tysha"
 path = "src/main.rs"
 
 [dependencies]
+# Pinned on purpose, see docs/decisions/0001-stack.md. Do not run `cargo update`.
+deep_filter = { git = "https://github.com/Rikorose/DeepFilterNet", rev = "7b14b895fe7fc42cab72b4a4c1e49c982bd6404b", default-features = false, features = ["tract", "default-model"] }
+tract-core = "=0.21.4"
+tract-onnx = "=0.21.4"
+tract-pulse = "=0.21.4"
+tract-hir = "=0.21.4"
+ndarray = "0.15"
 
 [profile.release]
 opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = true
+
+# In debug builds tract-core rejects models with duplicate node names, and
+# DeepFilterNet3 has them ("/convt3/Conv.bias"). Release builds have no such
+# check, so the model works there. Turned off for this one crate only.
+[profile.dev.package.tract-core]
+debug-assertions = false

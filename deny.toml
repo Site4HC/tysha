@@ -1,12 +1,19 @@
 # Rules for `cargo deny check advisories licenses`.
+# Every exception below is explained in docs/decisions/0001-stack.md.
 
 [graph]
 targets = ["x86_64-pc-windows-msvc"]
 
 [advisories]
 # Exceptions go here one ID at a time, each with a reason.
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0217", reason = "Only triggers when loading an NNEF model file. We load only the ONNX model built into the .exe. The fix needs tract 0.21.16, which deep_filter cannot use." },
+]
 
 [licenses]
 # Everything here is compatible with our MIT license.
 allow = ["MIT", "Apache-2.0", "Unicode-3.0", "CC0-1.0"]
+exceptions = [
+    # Build-time only (psm's build script), never ends up in the .exe.
+    { crate = "ar_archive_writer", allow = ["Apache-2.0 WITH LLVM-exception"] },
+]
