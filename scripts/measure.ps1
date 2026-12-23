@@ -35,6 +35,11 @@ if ($process.ExitCode -ne 0) {
     exit $process.ExitCode
 }
 
+if ($peak -eq 0) {
+    Write-Host 'bench ended before its memory could be measured'
+    exit 1
+}
+
 Write-Host "peak_ram_mb=$(Format-Megabytes $peak)"
 foreach ($exe in $exes) {
     Write-Host "size_mb=$(Format-Megabytes (Get-Item $exe).Length) $(Split-Path $exe -Leaf)"
