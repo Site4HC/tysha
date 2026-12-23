@@ -1,0 +1,12 @@
+# Rules for `cargo deny check advisories licenses`.
+
+[graph]
+targets = ["x86_64-pc-windows-msvc"]
+
+[advisories]
+# Exceptions go here one ID at a time, each with a reason.
+ignore = []
+
+[licenses]
+# Everything here is compatible with our MIT license.
+allow = ["MIT", "Apache-2.0", "Unicode-3.0", "CC0-1.0"]
