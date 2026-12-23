@@ -29,6 +29,7 @@ strip = true
 
 # In debug builds tract-core rejects models with duplicate node names, and
 # DeepFilterNet3 has them ("/convt3/Conv.bias"). Release builds have no such
-# check, so the model works there. Turned off for this one crate only.
+# check, so the model works there. This turns off all debug checks of tract-core,
+# there is no way to turn off just one. No other crate is affected.
 [profile.dev.package.tract-core]
 debug-assertions = false
