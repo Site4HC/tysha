@@ -1,11 +1,22 @@
-//! Developer tool: measures how fast DeepFilterNet3 runs on this computer.
+//! Developer tool: denoises WAV files and measures how fast DeepFilterNet3 runs on
+//! this computer.
 
+use std::fs;
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
 
 use anyhow::{Result, ensure};
 use df::tract::{DfParams, DfTract, RuntimeParams};
 use ndarray::{Array2, ArrayView2};
+use tysha::audio::SAMPLE_RATE;
+use tysha::audio::denoiser::{DeepFilter, Denoiser, Rnnoise, WithStrength};
+use tysha::audio::offline::denoise_all;
+use tysha::audio::wav::{read_mono_48k, write_mono_48k};
+
+const USAGE: &str = "\
+Usage: tysha-cli denoise <in.wav> <out.wav> [--strength 0..100] [--engine df|rnnoise]
+       tysha-cli bench";
 
 /// 10 ms of mono sound at 48 kHz, the only frame size the model accepts.
 const FRAME_SIZE: usize = 480;
@@ -19,12 +30,94 @@ fn main() -> Result<ExitCode> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["bench"] => bench()?,
-        _ => {
-            eprintln!("Usage: tysha-cli bench");
-            return Ok(ExitCode::from(2));
-        }
+        ["denoise", ref options @ ..] => match parse_denoise(options) {
+            Some(options) => denoise(&options)?,
+            None => return Ok(print_usage()),
+        },
+        _ => return Ok(print_usage()),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn print_usage() -> ExitCode {
+    eprintln!("{USAGE}");
+    ExitCode::from(2)
+}
+
+enum Engine {
+    DeepFilter,
+    Rnnoise,
+}
+
+struct DenoiseOptions<'a> {
+    input: &'a Path,
+    output: &'a Path,
+    strength: u8,
+    engine: Engine,
+}
+
+/// `None` if there is anything wrong with the options.
+fn parse_denoise<'a>(args: &[&'a str]) -> Option<DenoiseOptions<'a>> {
+    let mut paths = Vec::new();
+    let mut strength = 100;
+    let mut engine = Engine::DeepFilter;
+
+    let mut args = args.iter();
+    while let Some(&arg) = args.next() {
+        match arg {
+            "--strength" => strength = args.next()?.parse().ok().filter(|&s| s <= 100)?,
+            "--engine" => {
+                engine = match *args.next()? {
+                    "df" => Engine::DeepFilter,
+                    "rnnoise" => Engine::Rnnoise,
+                    _ => return None,
+                }
+            }
+            _ if arg.starts_with("--") => return None,
+            _ => paths.push(Path::new(arg)),
+        }
+    }
+    let [input, output] = paths[..] else {
+        return None;
+    };
+    Some(DenoiseOptions {
+        input,
+        output,
+        strength,
+        engine,
+    })
+}
+
+fn denoise(options: &DenoiseOptions) -> Result<()> {
+    // Compares real locations, because one file can be written as `a.wav` and `.\A.wav`.
+    if let (Ok(input), Ok(output)) = (
+        fs::canonicalize(options.input),
+        fs::canonicalize(options.output),
+    ) {
+        ensure!(
+            input != output,
+            "the input and the output are the same file, the recording would be lost"
+        );
+    }
+
+    let recording = read_mono_48k(options.input)?;
+    let engine: Box<dyn Denoiser> = match options.engine {
+        Engine::DeepFilter => Box::new(DeepFilter::new()?),
+        Engine::Rnnoise => Box::new(Rnnoise::new()),
+    };
+    let mut denoiser = WithStrength::new(engine, options.strength);
+
+    let start = Instant::now();
+    let denoised = denoise_all(&mut denoiser, &recording)?;
+    let elapsed = start.elapsed().as_secs_f64();
+    write_mono_48k(options.output, &denoised)?;
+
+    let duration = recording.len() as f64 / f64::from(SAMPLE_RATE);
+    println!(
+        "duration_s={duration:.2} processing_s={elapsed:.2} rtf={:.3}",
+        elapsed / duration
+    );
+    Ok(())
 }
 
 fn bench() -> Result<()> {
