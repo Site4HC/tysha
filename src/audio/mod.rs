@@ -2,6 +2,7 @@
 
 pub mod denoiser;
 pub mod devices;
+pub mod drift;
 pub mod framer;
 pub mod offline;
 pub mod wav;
