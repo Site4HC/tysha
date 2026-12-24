@@ -25,6 +25,7 @@ rubato = "5.1.1"
 nnnoiseless = { version = "0.5.2", default-features = false }
 cpal = "0.18.2"
 thiserror = "2.0.24"
+ringbuf = "0.6.1"
 
 [profile.release]
 opt-level = 3
@@ -38,3 +39,8 @@ strip = true
 # there is no way to turn off just one. No other crate is affected.
 [profile.dev.package.tract-core]
 debug-assertions = false
+
+# The resampler does millions of multiplications per second of sound. Without
+# optimization the simulated hours in tests/pipeline.rs take minutes.
+[profile.dev.package.rubato]
+opt-level = 3

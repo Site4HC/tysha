@@ -26,6 +26,11 @@ impl DriftController {
         }
     }
 
+    /// Forgets how much was waiting, but keeps what it has learned about the clocks.
+    pub fn restart(&mut self) {
+        self.smoothed_ms = None;
+    }
+
     /// Call it regularly with the average amount of sound that waited since the last call.
     /// Returns what to multiply the resampling ratio by. Below 1 the sound is used up faster.
     pub fn update(&mut self, waiting_ms: f64, elapsed_ms: f64) -> f64 {
@@ -180,6 +185,22 @@ mod tests {
             assert!(ratios.iter().all(|ratio| allowed.contains(ratio)));
             assert_eq!(*ratios.last().unwrap(), limit);
         }
+    }
+
+    #[test]
+    fn restart_keeps_the_learned_drift() {
+        let mut simulation = Simulation::new(DriftController::new(TARGET_MS), 100.0);
+        for _ in 0..120 {
+            simulation.run_second();
+        }
+        simulation.controller.update(500.0, 10.0);
+        simulation.controller.restart();
+
+        let correction_ppm = (simulation.controller.update(TARGET_MS, 10.0) - 1.0) * 1e6;
+        assert!(
+            (correction_ppm + 100.0).abs() <= 20.0,
+            "{correction_ppm:.1} ppm"
+        );
     }
 
     #[test]
