@@ -16,6 +16,8 @@ microphone -> Tysha (DeepFilterNet3 neural network) -> CABLE Input -> Discord, Z
 
 To pass the clean sound to other apps, you need VB-Cable, a free virtual audio cable. You install it separately from [vb-audio.com](https://vb-audio.com/Cable/). Tysha itself does not need administrator rights, but the VB-Cable installer does, just once. Restart your PC after installing it. Then you choose "CABLE Output" as the microphone in Discord or Zoom.
 
+Other programs must not play sound into "CABLE Input". If they do, people will hear that sound together with your voice. Check the settings of your sound software: SteelSeries Sonar, for example, may pick CABLE Input by itself as the output for Game and Chat.
+
 The sound is processed only on your computer. Tysha makes no network requests and never saves the sound to disk.
 
 ## Planned for version 1.0
