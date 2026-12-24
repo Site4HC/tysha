@@ -167,6 +167,8 @@ fn parse_latency(args: &[&str]) -> Option<LatencyTest> {
 const LATENCY_SECONDS: u64 = 24;
 /// The model looks this far ahead. Collecting a frame is already a part of the measurement.
 const MODEL_LOOKAHEAD_MS: f64 = 30.0;
+const MAX_LATENCY_MS: u32 = 130;
+const GOAL_LATENCY_MS: u32 = 100;
 
 fn latency(test: LatencyTest) -> Result<ExitCode> {
     let devices = devices::list()?;
@@ -208,12 +210,8 @@ fn latency(test: LatencyTest) -> Result<ExitCode> {
             println!("  output of Windows and VB-Cable:{rest_ms:5.1} ms");
             // A program that listens to the cable gets the sound in packets too.
             let program_ms = probes[1].delivery_ms();
-            let total_ms = whole.median_ms + program_ms;
-            println!("CABLE Output -> a program that listens: {program_ms:.1} ms");
-            println!(
-                "together {total_ms:.0} ms, with the neural network about {:.0} ms, the limit is 80",
-                total_ms + MODEL_LOOKAHEAD_MS
-            );
+            println!("{}", describe_total(whole.median_ms));
+            println!("CABLE Output -> a program that listens: {program_ms:.1} ms more");
             println!(
                 "not included: the microphone itself and the radio of a wireless headset, \
                  everything before Windows gets the sound"
@@ -249,6 +247,14 @@ fn latency(test: LatencyTest) -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// The limits count from the microphone to CABLE Output, see ADR-0005.
+fn describe_total(to_cable_output_ms: f64) -> String {
+    format!(
+        "with the neural network about {:.0} ms, the limit is {MAX_LATENCY_MS}, the goal is {GOAL_LATENCY_MS}",
+        to_cable_output_ms + MODEL_LOOKAHEAD_MS
+    )
 }
 
 /// Records for the whole time and calls `watch` ten times a second.
@@ -534,6 +540,14 @@ mod tests {
         for bad in ["127", "4801", "abc"] {
             assert_eq!(parse_run(&["--cable-buffer", bad]), None);
         }
+    }
+
+    #[test]
+    fn total_is_compared_with_the_limits() {
+        assert_eq!(
+            describe_total(131.2),
+            "with the neural network about 161 ms, the limit is 130, the goal is 100"
+        );
     }
 
     #[test]

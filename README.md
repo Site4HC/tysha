@@ -20,7 +20,7 @@ The sound is processed only on your computer. Tysha makes no network requests an
 
 ## Planned for version 1.0
 
-- Noise removal with a total delay of up to 80 ms.
+- Noise removal with a delay of up to 130 ms from the microphone to CABLE Output. The goal is 100 ms.
 - A tray icon to turn it on and off.
 - A settings window: microphone, strength, level meters, and a way to hear yourself.
 - A global hotkey and start with Windows.
