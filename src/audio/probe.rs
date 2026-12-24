@@ -273,10 +273,12 @@ fn summarize(mut delays_ms: Vec<f64>) -> Option<Summary> {
 /// Counts pieces of perfect silence of 1 ms and more inside the sound. A real microphone is
 /// never perfectly silent, so there a buffer has run dry, ours or one of Windows.
 fn count_holes(samples: &[f32]) -> usize {
+    // The first second after the first sound is still a part of the start.
+    let first = samples.iter().position(|sample| sample.abs() > SILENCE);
+    let start = first.map_or(samples.len(), |first| first + SAMPLE_RATE as usize);
     let mut holes = 0;
-    // Before the first sound nothing is missing yet.
     let mut silent = None;
-    for sample in samples {
+    for sample in samples.iter().skip(start) {
         if sample.abs() > SILENCE {
             holes += usize::from(silent.is_some_and(|len| len >= MIN_HOLE));
             silent = Some(0);
@@ -304,6 +306,10 @@ mod tests {
 
         assert_eq!(count_holes(&sound), 0);
         assert_eq!(count_holes(&[]), 0);
+        // Settling right after the start is not a hole.
+        let start = [&sound[..], &silence(480), &sound, &silence(480), &sound].concat();
+        assert_eq!(count_holes(&start), 0);
+        let sound = sound.repeat(13);
         // Before the first sound and after the last one nothing is missing.
         assert_eq!(
             count_holes(&[silence(9_000), sound.clone(), silence(9_000)].concat()),
