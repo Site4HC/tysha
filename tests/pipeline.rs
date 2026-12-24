@@ -1,11 +1,14 @@
 //! Runs the whole way of the sound without any devices, on simulated clocks.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use tysha::audio::denoiser::Passthrough;
 use tysha::audio::devices::Format;
 use tysha::audio::meter::Level;
-use tysha::audio::pipeline::{CableReader, MicWriter, Pipeline, Setup, Stats, connect};
+use tysha::audio::pipeline::{
+    CableReader, Caller, MicWriter, PauseMeter, Pauses, Pipeline, Setup, Stats, connect,
+};
 
 const MS: i64 = 1_000_000;
 const SECOND: i64 = 1000 * MS;
@@ -146,8 +149,10 @@ impl Simulation {
         std::mem::take(&mut self.heard)
     }
 
+    /// Underruns and everything that was thrown away.
     fn glitches(&self) -> (u64, u64) {
-        (self.stats.underruns(), self.stats.overruns())
+        let stats = &self.stats;
+        (stats.underruns(), stats.dropped() + stats.overflows())
     }
 }
 
@@ -396,7 +401,7 @@ fn large_requests_of_the_cable_are_not_underruns() {
     }
 
     assert!(started);
-    assert_eq!((stats.underruns(), stats.overruns()), (0, 0));
+    assert_eq!((stats.underruns(), stats.dropped()), (0, 0));
 }
 
 #[test]
@@ -416,6 +421,61 @@ fn burst_at_the_start_is_not_an_overrun() {
     simulation.run(SECOND);
     let waiting_ms = simulation.stats.waiting_ms();
     assert!((waiting_ms - 20.0).abs() <= 5.0, "{waiting_ms} ms waiting");
+}
+
+/// Different causes, different counters.
+#[test]
+fn dropped_sound_and_full_buffers_are_counted_apart() {
+    let mut simulation = Simulation::new(mono(48_000), 20.0);
+    simulation.run(SECOND);
+    // 60 ms at once: too much is waiting, but the buffers are not full.
+    simulation.writer.write(&[0.0; 60 * 48]);
+    simulation.run(100 * MS);
+    assert_eq!(simulation.stats.dropped(), 1);
+    assert_eq!(simulation.stats.overflows(), 0);
+
+    // More than the whole buffer of the microphone.
+    simulation.run(SECOND);
+    simulation.writer.write(&[0.0; 250 * 48]);
+    assert_eq!(simulation.stats.dropped(), 1);
+    assert_eq!(simulation.stats.overflows(), 1);
+    assert_eq!(simulation.stats.xruns(), 0);
+}
+
+#[test]
+fn longest_pause_of_every_thread_is_kept() {
+    let stats = Arc::new(Stats::default());
+    let start = Instant::now();
+    let call = |meter: &mut PauseMeter, ms: &[u64]| {
+        for &ms in ms {
+            meter.call(start + Duration::from_millis(ms));
+        }
+    };
+    let [mut mic, mut cable, mut processing] = [Caller::Mic, Caller::Cable, Caller::Processing]
+        .map(|caller| PauseMeter::new(caller, stats.clone()));
+    // The first call has nothing to be compared with.
+    call(&mut mic, &[1000, 1010, 1035, 1045]);
+    call(&mut cable, &[0, 10, 21]);
+    call(&mut processing, &[5]);
+    let pauses = stats.take_pauses();
+    assert_eq!(
+        pauses,
+        Pauses {
+            mic_ms: 25.0,
+            cable_ms: 11.0,
+            processing_ms: 0.0
+        }
+    );
+
+    // Taking starts over, but the time of the last call is not forgotten.
+    call(&mut mic, &[1057]);
+    call(&mut processing, &[7]);
+    let later = stats.take_pauses();
+    assert_eq!(
+        (later.mic_ms, later.cable_ms, later.processing_ms),
+        (12.0, 0.0, 2.0)
+    );
+    assert_eq!(later.max(pauses).mic_ms, 25.0);
 }
 
 #[test]

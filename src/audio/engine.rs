@@ -16,7 +16,7 @@ use super::SAMPLE_RATE;
 use super::denoiser::Denoiser;
 use super::devices::{self, DeviceInfo, Format, find_cable_input, pick_microphone};
 use super::meter::Level;
-use super::pipeline::{Pipeline, PipelineEnds, Setup, Stats, connect};
+use super::pipeline::{Caller, PauseMeter, Pauses, Pipeline, PipelineEnds, Setup, Stats, connect};
 use super::priority::AudioPriority;
 
 pub const DEFAULT_TARGET_MS: f64 = 20.0;
@@ -73,7 +73,12 @@ pub struct Status {
     pub waiting_ms: f32,
     pub correction_ppm: f32,
     pub underruns: u64,
-    pub overruns: u64,
+    /// What went wrong and where, see `Stats`.
+    pub dropped: u64,
+    pub overflows: u64,
+    pub xruns: u64,
+    /// The longest pauses since the last call of `status`.
+    pub pauses: Pauses,
     pub reconnects: u64,
     /// The sound works, but may break when the processor is busy.
     pub low_priority: bool,
@@ -130,7 +135,10 @@ impl Engine {
             waiting_ms: self.stats.waiting_ms(),
             correction_ppm: self.stats.correction_ppm(),
             underruns: self.stats.underruns(),
-            overruns: self.stats.overruns(),
+            dropped: self.stats.dropped(),
+            overflows: self.stats.overflows(),
+            xruns: self.stats.xruns(),
+            pauses: self.stats.take_pauses(),
             low_priority: self.stats.low_priority(),
         }
     }
@@ -180,6 +188,8 @@ impl Session {
 
         // The threads of the callbacks belong to cpal, so only the callbacks themselves can
         // ask for the priority. They do it once, before their first sound.
+        let mut mic_pauses = PauseMeter::new(Caller::Mic, stats.clone());
+        let mut cable_pauses = PauseMeter::new(Caller::Cable, stats.clone());
         let (mut mic_priority, mic_stats) = (None, stats.clone());
         let (mut cable_priority, cable_stats) = (None, stats.clone());
         let mic_stream = open_device(choice.mic)?.build_input_stream(
@@ -187,6 +197,7 @@ impl Session {
             move |sound: &[f32], _: &_| {
                 mic_priority
                     .get_or_insert_with(|| raise_priority(&mic_stats, AudioPriority::raise));
+                mic_pauses.call(Instant::now());
                 writer.write(sound);
             },
             on_error(stats, &error_sender, "microphone"),
@@ -197,6 +208,7 @@ impl Session {
             move |sound: &mut [f32], _: &_| {
                 cable_priority
                     .get_or_insert_with(|| raise_priority(&cable_stats, AudioPriority::raise));
+                cable_pauses.call(Instant::now());
                 reader.read(sound);
             },
             on_error(stats, &error_sender, "CABLE Input"),
@@ -283,7 +295,7 @@ fn on_error(
     move |error| match error.kind() {
         ErrorKind::Xrun => {
             if stats.callbacks()[0] > calls_before {
-                stats.count_overrun();
+                stats.count_xrun();
             }
         }
         _ => {
@@ -333,7 +345,8 @@ impl Worker {
                     };
                     let _priority = raise_priority(&stats, AudioPriority::raise);
                     let _ = ready_sender.send(Ok(()));
-                    if let Err(error) = process(&mut pipeline, &stop) {
+                    let mut pauses = PauseMeter::new(Caller::Processing, stats);
+                    if let Err(error) = process(&mut pipeline, &mut pauses, &stop) {
                         let _ = errors.send(format!("processing: {error:#}"));
                     }
                 })?
@@ -359,8 +372,9 @@ impl Drop for ReportStop {
     }
 }
 
-fn process(pipeline: &mut Pipeline, stop: &AtomicBool) -> Result<()> {
+fn process(pipeline: &mut Pipeline, pauses: &mut PauseMeter, stop: &AtomicBool) -> Result<()> {
     while !stop.load(Relaxed) {
+        pauses.call(Instant::now());
         while pipeline.step()? {}
         thread::sleep(POLL);
     }
@@ -795,17 +809,17 @@ mod tests {
             target_ms: DEFAULT_TARGET_MS,
         };
         let stats = Arc::<Stats>::default();
-        for overruns in [1, 2] {
+        for xruns in [1, 2] {
             // The second time is a reconnect with the same counters.
             let (mut writer, _ends, _reader) = connect(&setup, stats.clone());
             let (sender, problems) = mpsc::channel();
             let mut on_error = on_error(&stats, &sender, "microphone");
 
             on_error(ErrorKind::Xrun.into());
-            assert_eq!(stats.overruns(), overruns - 1);
+            assert_eq!(stats.xruns(), xruns - 1);
             writer.write(&[0.0; 480]);
             on_error(ErrorKind::Xrun.into());
-            assert_eq!(stats.overruns(), overruns);
+            assert_eq!(stats.xruns(), xruns);
             assert!(problems.try_recv().is_err());
 
             on_error(ErrorKind::DeviceNotAvailable.into());

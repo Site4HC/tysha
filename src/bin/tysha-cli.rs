@@ -119,15 +119,22 @@ fn describe_state(state: &State) -> String {
 
 fn describe_status(status: &Status) -> String {
     format!(
-        "rms={:.1} peak={:.1} dBFS waiting={:.1}ms drift={:+.0}ppm underruns={} overruns={} reconnects={}",
+        "rms={:.1} peak={:.1} dBFS waiting={:.1}ms drift={:+.0}ppm \
+         underruns={} dropped={} overflows={} xruns={} reconnects={} \
+         pauses mic={:.1} cable={:.1} processing={:.1}ms",
         status.level.rms_db,
         status.level.peak_db,
         status.waiting_ms,
         // The sound is used up as much faster as the clock of the microphone is fast.
         -status.correction_ppm,
         status.underruns,
-        status.overruns,
-        status.reconnects
+        status.dropped,
+        status.overflows,
+        status.xruns,
+        status.reconnects,
+        status.pauses.mic_ms,
+        status.pauses.cable_ms,
+        status.pauses.processing_ms
     )
 }
 
@@ -363,6 +370,7 @@ fn noise_frames(count: usize) -> Vec<Frame> {
 mod tests {
     use super::*;
     use tysha::audio::meter::Level;
+    use tysha::audio::pipeline::Pauses;
 
     #[test]
     fn run_options_are_parsed() {
@@ -395,13 +403,22 @@ mod tests {
             // The sound is used up faster, so the clock of the microphone is fast.
             correction_ppm: -41.8,
             underruns: 1,
-            overruns: 2,
-            reconnects: 3,
+            dropped: 2,
+            overflows: 3,
+            xruns: 4,
+            reconnects: 5,
+            pauses: Pauses {
+                mic_ms: 10.12,
+                cable_ms: 11.0,
+                processing_ms: 1.96,
+            },
             low_priority: false,
         };
         assert_eq!(
             describe_status(&status),
-            "rms=-32.1 peak=-18.4 dBFS waiting=19.8ms drift=+42ppm underruns=1 overruns=2 reconnects=3"
+            "rms=-32.1 peak=-18.4 dBFS waiting=19.8ms drift=+42ppm \
+             underruns=1 dropped=2 overflows=3 xruns=4 reconnects=5 \
+             pauses mic=10.1 cable=11.0 processing=2.0ms"
         );
     }
 

@@ -8,6 +8,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
+use std::time::Instant;
+
 use anyhow::Result;
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
@@ -58,7 +60,11 @@ pub struct Stats {
     cable_callbacks: AtomicU64,
     low_priority: AtomicBool,
     underruns: AtomicU64,
-    overruns: AtomicU64,
+    dropped: AtomicU64,
+    overflows: AtomicU64,
+    xruns: AtomicU64,
+    /// The longest pauses in microseconds since they were last taken.
+    pauses: [AtomicU32; 3],
     waiting_ms: AtomicF32,
     correction_ppm: AtomicF32,
     rms_db: AtomicF32,
@@ -85,7 +91,10 @@ impl Default for Stats {
             cable_callbacks: AtomicU64::default(),
             low_priority: AtomicBool::default(),
             underruns: AtomicU64::default(),
-            overruns: AtomicU64::default(),
+            dropped: AtomicU64::default(),
+            overflows: AtomicU64::default(),
+            xruns: AtomicU64::default(),
+            pauses: Default::default(),
             waiting_ms: AtomicF32::default(),
             correction_ppm: AtomicF32::default(),
             rms_db: AtomicF32::default(),
@@ -102,9 +111,32 @@ impl Stats {
         self.underruns.load(Relaxed)
     }
 
-    /// How many times sound was thrown away, because there was too much of it.
-    pub fn overruns(&self) -> u64 {
-        self.overruns.load(Relaxed)
+    /// How many times `CableReader` threw sound away, because too much of it was waiting.
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Relaxed)
+    }
+
+    /// How many times a buffer was full, so that new sound did not fit.
+    pub fn overflows(&self) -> u64 {
+        self.overflows.load(Relaxed)
+    }
+
+    /// How many times Windows lost sound of the microphone before giving it to us.
+    pub fn xruns(&self) -> u64 {
+        self.xruns.load(Relaxed)
+    }
+
+    /// The longest pauses since the last call.
+    pub fn take_pauses(&self) -> Pauses {
+        let [mic, cable, processing] = self
+            .pauses
+            .each_ref()
+            .map(|pause| pause.swap(0, Relaxed) as f32 / 1000.0);
+        Pauses {
+            mic_ms: mic,
+            cable_ms: cable,
+            processing_ms: processing,
+        }
     }
 
     /// How many times the microphone and the cable have called back.
@@ -143,8 +175,60 @@ impl Stats {
         self.peak_db.set(level.peak_db);
     }
 
-    pub(super) fn count_overrun(&self) {
-        self.overruns.fetch_add(1, Relaxed);
+    pub(super) fn count_xrun(&self) {
+        self.xruns.fetch_add(1, Relaxed);
+    }
+}
+
+/// The longest time between two calls of each thread. The microphone and the cable normally
+/// call every 10 ms, the processing thread wakes up every 1-2 ms.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Pauses {
+    pub mic_ms: f32,
+    pub cable_ms: f32,
+    pub processing_ms: f32,
+}
+
+impl Pauses {
+    /// The longer one of each.
+    pub fn max(self, other: Self) -> Self {
+        Self {
+            mic_ms: self.mic_ms.max(other.mic_ms),
+            cable_ms: self.cable_ms.max(other.cable_ms),
+            processing_ms: self.processing_ms.max(other.processing_ms),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Caller {
+    Mic,
+    Cable,
+    Processing,
+}
+
+/// Measures the pauses between the calls of one thread. Allocates and locks nothing.
+pub struct PauseMeter {
+    caller: Caller,
+    last: Option<Instant>,
+    stats: Arc<Stats>,
+}
+
+impl PauseMeter {
+    pub fn new(caller: Caller, stats: Arc<Stats>) -> Self {
+        Self {
+            caller,
+            last: None,
+            stats,
+        }
+    }
+
+    pub fn call(&mut self, now: Instant) {
+        if let Some(last) = self.last.replace(now) {
+            let pause = now.duration_since(last).as_micros();
+            let pause = u32::try_from(pause).unwrap_or(u32::MAX);
+            self.stats.pauses[self.caller as usize].fetch_max(pause, Relaxed);
+        }
     }
 }
 
@@ -222,7 +306,7 @@ impl MicWriter {
         });
         let count = mono.len();
         if self.ring.push_iter(mono) < count {
-            self.stats.count_overrun();
+            self.stats.overflows.fetch_add(1, Relaxed);
         }
     }
 }
@@ -242,7 +326,7 @@ impl CableReader {
             return;
         }
         if self.playing && too_much {
-            self.stats.count_overrun();
+            self.stats.dropped.fetch_add(1, Relaxed);
         }
         if !self.playing || too_much {
             // What is left after this read stays in whole frames, because frames is how
@@ -369,7 +453,7 @@ impl Pipeline {
         let mut denoised: Frame = [0.0; FRAME_SIZE];
         self.denoiser.process(&frame, &mut denoised)?;
         if self.ends.cable.push_slice(&denoised) < FRAME_SIZE {
-            self.ends.stats.count_overrun();
+            self.ends.stats.overflows.fetch_add(1, Relaxed);
         }
 
         // Two frames in a row have no step without a frame between them.
