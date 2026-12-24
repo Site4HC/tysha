@@ -27,6 +27,9 @@ cpal = "0.18.2"
 thiserror = "2.0.24"
 ringbuf = "0.6.1"
 windows-sys = { version = "0.61.2", default-features = false, features = ["Win32_Foundation", "Win32_System_Threading"] }
+tracing = { version = "0.1.45", default-features = false, features = ["std"] }
+tracing-appender = "0.2.6"
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "std"] }
 
 [profile.release]
 opt-level = 3

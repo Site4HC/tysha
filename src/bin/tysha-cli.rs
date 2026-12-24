@@ -10,15 +10,15 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
 use df::tract::RuntimeParams;
+use tracing_appender::non_blocking::WorkerGuard;
 use tysha::audio::SAMPLE_RATE;
 use tysha::audio::denoiser::{DeepFilter, Denoiser, Passthrough, Rnnoise, WithStrength};
-use tysha::audio::devices::{
-    self, DeviceInfo, Direction, Format, find_cable_input, pick_microphone,
-};
-use tysha::audio::engine::{self, DEFAULT_TARGET_MS, EngineOptions, State, Status};
+use tysha::audio::devices::{self, DeviceInfo, Direction, find_cable_input, pick_microphone};
+use tysha::audio::engine::{self, DEFAULT_TARGET_MS, EngineOptions, State};
 use tysha::audio::framer::{FRAME_SIZE, Frame};
 use tysha::audio::offline::denoise_all;
 use tysha::audio::wav::{read_mono_48k, write_mono_48k};
+use tysha::logging;
 
 const USAGE: &str = "\
 Usage: tysha-cli devices
@@ -75,8 +75,24 @@ fn parse_run(args: &[&str]) -> Option<EngineOptions> {
     Some(EngineOptions { mic, target_ms })
 }
 
+/// Without the log the sound still works, so a problem with it is only a warning.
+fn start_log() -> Option<WorkerGuard> {
+    let dir = logging::default_dir()?;
+    match logging::init(&dir) {
+        Ok(guard) => {
+            println!("log: {}", dir.display());
+            Some(guard)
+        }
+        Err(error) => {
+            println!("warning: there will be no log: {error:#}");
+            None
+        }
+    }
+}
+
 /// Works until Ctrl+C.
 fn run(options: EngineOptions) {
+    let _log = start_log();
     let engine = engine::Engine::start(options, Arc::new(|| Ok(Box::new(Passthrough))));
     let mut shown = None;
     let mut warned = false;
@@ -84,7 +100,7 @@ fn run(options: EngineOptions) {
         thread::sleep(Duration::from_secs(1));
         let status = engine.status();
         if shown.as_ref() != Some(&status.state) {
-            println!("{}", describe_state(&status.state));
+            println!("{}", status.state);
             shown = Some(status.state.clone());
         }
         if status.low_priority && !warned {
@@ -92,54 +108,9 @@ fn run(options: EngineOptions) {
             warned = true;
         }
         if matches!(status.state, State::Running { .. }) {
-            println!("{}", describe_status(&status));
+            println!("{status}");
         }
     }
-}
-
-fn describe_state(state: &State) -> String {
-    match state {
-        State::Waiting { reason } => format!("waiting: {reason}"),
-        State::Running {
-            mic,
-            format,
-            instead_of,
-        } => {
-            let note = instead_of
-                .as_ref()
-                .map(|default| format!(" ({default} is the default, but it is virtual)"));
-            format!(
-                "microphone: {mic}, {}{}",
-                describe_format(*format),
-                note.unwrap_or_default()
-            )
-        }
-    }
-}
-
-fn describe_status(status: &Status) -> String {
-    format!(
-        "rms={:.1} peak={:.1} dBFS waiting={:.1}ms drift={:+.0}ppm \
-         underruns={} dropped={} overflows={} xruns={} reconnects={} \
-         pauses mic={:.1} cable={:.1} processing={:.1}ms",
-        status.level.rms_db,
-        status.level.peak_db,
-        status.waiting_ms,
-        // The sound is used up as much faster as the clock of the microphone is fast.
-        -status.correction_ppm,
-        status.underruns,
-        status.dropped,
-        status.overflows,
-        status.xruns,
-        status.reconnects,
-        status.pauses.mic_ms,
-        status.pauses.cable_ms,
-        status.pauses.processing_ms
-    )
-}
-
-fn describe_format(format: Format) -> String {
-    format!("{} Hz, {} ch", format.sample_rate, format.channels)
 }
 
 enum Engine {
@@ -235,7 +206,7 @@ fn describe_devices(devices: &[DeviceInfo]) -> String {
 
 fn describe_device(device: &DeviceInfo) -> String {
     let format = match device.format {
-        Some(format) => describe_format(format),
+        Some(format) => format.to_string(),
         None => "unknown format".into(),
     };
     let is_input = device.direction == Direction::Input;
@@ -369,6 +340,8 @@ fn noise_frames(count: usize) -> Vec<Frame> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tysha::audio::devices::Format;
+    use tysha::audio::engine::Status;
     use tysha::audio::meter::Level;
     use tysha::audio::pipeline::Pauses;
 
@@ -415,7 +388,7 @@ mod tests {
             low_priority: false,
         };
         assert_eq!(
-            describe_status(&status),
+            status.to_string(),
             "rms=-32.1 peak=-18.4 dBFS waiting=19.8ms drift=+42ppm \
              underruns=1 dropped=2 overflows=3 xruns=4 reconnects=5 \
              pauses mic=10.1 cable=11.0 processing=2.0ms"
@@ -432,22 +405,16 @@ mod tests {
             },
             instead_of: None,
         };
-        assert_eq!(
-            describe_state(&state),
-            "microphone: Realtek, 48000 Hz, 2 ch"
-        );
+        assert_eq!(state.to_string(), "microphone: Realtek, 48000 Hz, 2 ch");
         if let State::Running { instead_of, .. } = &mut state {
             *instead_of = Some("Sonar".into());
         }
         assert_eq!(
-            describe_state(&state),
+            state.to_string(),
             "microphone: Realtek, 48000 Hz, 2 ch (Sonar is the default, but it is virtual)"
         );
         let reason = "it is gone".into();
-        assert_eq!(
-            describe_state(&State::Waiting { reason }),
-            "waiting: it is gone"
-        );
+        assert_eq!(State::Waiting { reason }.to_string(), "waiting: it is gone");
     }
 
     fn device(direction: Direction, name: &str, driver: &str, is_default: bool) -> DeviceInfo {

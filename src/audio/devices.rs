@@ -1,5 +1,7 @@
 //! Finds microphones and the VB-Cable output, and decides which microphone to use.
 
+use std::fmt;
+
 use anyhow::Result;
 use cpal::traits::{DeviceTrait, HostTrait};
 use cpal::{Device, DeviceDirection, DeviceId};
@@ -18,6 +20,12 @@ pub enum Direction {
 pub struct Format {
     pub sample_rate: u32,
     pub channels: u16,
+}
+
+impl fmt::Display for Format {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} Hz, {} ch", self.sample_rate, self.channels)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

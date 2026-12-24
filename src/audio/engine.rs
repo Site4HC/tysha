@@ -1,12 +1,12 @@
 //! Connects the microphone, the processing thread and the cable.
 
-use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use std::{fmt, io};
 
 use anyhow::{Context, Result, anyhow};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -18,6 +18,7 @@ use super::devices::{self, DeviceInfo, Format, find_cable_input, pick_microphone
 use super::meter::Level;
 use super::pipeline::{Caller, PauseMeter, Pauses, Pipeline, PipelineEnds, Setup, Stats, connect};
 use super::priority::AudioPriority;
+use crate::logging::MinuteReport;
 
 pub const DEFAULT_TARGET_MS: f64 = 20.0;
 
@@ -84,22 +85,77 @@ pub struct Status {
     pub low_priority: bool,
 }
 
+impl fmt::Display for State {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Waiting { reason } => write!(f, "waiting: {reason}"),
+            Self::Running {
+                mic,
+                format,
+                instead_of,
+            } => {
+                write!(f, "microphone: {mic}, {format}")?;
+                if let Some(default) = instead_of {
+                    write!(f, " ({default} is the default, but it is virtual)")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Everything except the state, in one line.
+impl fmt::Display for Status {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "rms={:.1} peak={:.1} dBFS waiting={:.1}ms drift={:+.0}ppm \
+             underruns={} dropped={} overflows={} xruns={} reconnects={} \
+             pauses mic={:.1} cable={:.1} processing={:.1}ms",
+            self.level.rms_db,
+            self.level.peak_db,
+            self.waiting_ms,
+            // The sound is used up as much faster as the clock of the microphone is fast.
+            -self.correction_ppm,
+            self.underruns,
+            self.dropped,
+            self.overflows,
+            self.xruns,
+            self.reconnects,
+            self.pauses.mic_ms,
+            self.pauses.cable_ms,
+            self.pauses.processing_ms
+        )
+    }
+}
+
 /// Works until it is dropped, whatever happens to the devices.
 pub struct Engine {
-    /// The state and the number of reconnects.
-    shared: Arc<Mutex<(State, u64)>>,
+    shared: Arc<Mutex<Shared>>,
     stats: Arc<Stats>,
     stop: Option<Sender<()>>,
     thread: Option<JoinHandle<()>>,
 }
 
+/// What the thread of the engine tells to `Engine::status`.
+struct Shared {
+    state: State,
+    reconnects: u64,
+    /// Since the last call of `status`.
+    pauses: Pauses,
+}
+
 impl Engine {
     pub fn start(options: EngineOptions, new_denoiser: DenoiserFactory) -> Self {
-        let shared = Arc::new(Mutex::new((State::starting(), 0)));
+        let shared = Arc::new(Mutex::new(Shared {
+            state: State::starting(),
+            reconnects: 0,
+            pauses: Pauses::default(),
+        }));
         let stats = Arc::<Stats>::default();
         let (stop, stopped) = mpsc::channel();
         let thread = {
-            let shared = shared.clone();
+            let (shared, stats) = (shared.clone(), stats.clone());
             let mut supervisor = Supervisor::new(SoundDevices {
                 options,
                 new_denoiser,
@@ -107,10 +163,19 @@ impl Engine {
             });
             thread::spawn(move || {
                 let start = Instant::now();
+                let mut journal = Journal::default();
                 loop {
-                    supervisor.tick(start.elapsed());
-                    *shared.lock().unwrap_or_else(PoisonError::into_inner) =
-                        (supervisor.state.clone(), supervisor.reconnects);
+                    let now = start.elapsed();
+                    supervisor.tick(now);
+                    let pauses = stats.take_pauses();
+                    let (state, reconnects) = (&supervisor.state, supervisor.reconnects);
+                    {
+                        let mut shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                        shared.state = state.clone();
+                        shared.reconnects = reconnects;
+                        shared.pauses = shared.pauses.max(pauses);
+                    }
+                    journal.write(now, &stats, state, reconnects, pauses);
                     if stopped.recv_timeout(CHECK) != Err(RecvTimeoutError::Timeout) {
                         return;
                     }
@@ -126,20 +191,64 @@ impl Engine {
     }
 
     pub fn status(&self) -> Status {
-        let shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-        let (state, reconnects) = shared.clone();
-        Status {
+        let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let pauses = std::mem::take(&mut shared.pauses);
+        Status::new(&self.stats, shared.state.clone(), shared.reconnects, pauses)
+    }
+}
+
+impl Status {
+    fn new(stats: &Stats, state: State, reconnects: u64, pauses: Pauses) -> Self {
+        Self {
             state,
             reconnects,
-            level: self.stats.level(),
-            waiting_ms: self.stats.waiting_ms(),
-            correction_ppm: self.stats.correction_ppm(),
-            underruns: self.stats.underruns(),
-            dropped: self.stats.dropped(),
-            overflows: self.stats.overflows(),
-            xruns: self.stats.xruns(),
-            pauses: self.stats.take_pauses(),
-            low_priority: self.stats.low_priority(),
+            pauses,
+            level: stats.level(),
+            waiting_ms: stats.waiting_ms(),
+            correction_ppm: stats.correction_ppm(),
+            underruns: stats.underruns(),
+            dropped: stats.dropped(),
+            overflows: stats.overflows(),
+            xruns: stats.xruns(),
+            low_priority: stats.low_priority(),
+        }
+    }
+}
+
+/// Decides what goes to the log. Works on the thread of the engine, never in a callback.
+#[derive(Default)]
+struct Journal {
+    report: MinuteReport,
+    /// Since the last line of the report.
+    pauses: Pauses,
+    state: Option<State>,
+    low_priority: bool,
+}
+
+impl Journal {
+    fn write(
+        &mut self,
+        now: Duration,
+        stats: &Stats,
+        state: &State,
+        reconnects: u64,
+        pauses: Pauses,
+    ) {
+        if self.state.as_ref() != Some(state) {
+            tracing::info!("{state}");
+            self.state = Some(state.clone());
+        }
+        if stats.low_priority() && !self.low_priority {
+            tracing::warn!("Windows refused the audio priority, the sound may break");
+        }
+        self.low_priority = stats.low_priority();
+
+        self.pauses = self.pauses.max(pauses);
+        let since_last_line = self.pauses;
+        let status = || Status::new(stats, state.clone(), reconnects, since_last_line);
+        if let Some(line) = self.report.line(now, status) {
+            tracing::info!("{line}");
+            self.pauses = Pauses::default();
         }
     }
 }
@@ -467,6 +576,7 @@ impl<B: Backend> Supervisor<B> {
             let Some(reason) = self.problem(now) else {
                 return;
             };
+            tracing::warn!("lost the sound: {reason}");
             self.session = None;
             self.state = State::Waiting { reason };
         }
