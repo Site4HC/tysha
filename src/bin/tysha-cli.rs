@@ -24,10 +24,10 @@ use tysha::logging;
 
 const USAGE: &str = "\
 Usage: tysha-cli devices
-       tysha-cli run [--mic <part of the name>] [--buffer-ms 5..100]
-       tysha-cli latency --mic <part of the name> [--buffer-ms 5..100]
+       tysha-cli run [--mic <part of the name>] [--buffer-ms 5..100] [--cable-buffer 128..4800]
+       tysha-cli latency --mic <part of the name> [--buffer-ms 5..100] [--cable-buffer 128..4800]
        tysha-cli latency --mic <part of the name> --against <part of the name>
-       tysha-cli latency --cable
+       tysha-cli latency --cable [--cable-buffer 128..4800]
        tysha-cli denoise <in.wav> <out.wav> [--strength 0..100] [--engine df|rnnoise]
        tysha-cli bench";
 
@@ -68,6 +68,7 @@ fn print_usage() -> ExitCode {
 fn parse_run(args: &[&str]) -> Option<EngineOptions> {
     let mut mic = None;
     let mut target_ms = DEFAULT_TARGET_MS;
+    let mut cable_buffer = None;
 
     let mut args = args.iter();
     while let Some(&arg) = args.next() {
@@ -78,10 +79,20 @@ fn parse_run(args: &[&str]) -> Option<EngineOptions> {
                 let ms = value.parse::<u8>().ok();
                 target_ms = ms.filter(|ms| (5..=100).contains(ms))?.into();
             }
+            "--cable-buffer" => cable_buffer = Some(parse_frames(value)?),
             _ => return None,
         }
     }
-    Some(EngineOptions { mic, target_ms })
+    Some(EngineOptions {
+        mic,
+        target_ms,
+        cable_buffer,
+    })
+}
+
+fn parse_frames(value: &str) -> Option<u32> {
+    let frames = value.parse().ok();
+    frames.filter(|frames| (128..=4800).contains(frames))
 }
 
 /// Without the log the sound still works, so a problem with it is only a warning.
@@ -129,13 +140,16 @@ enum LatencyTest {
     /// How much later one microphone hears the same sound than another.
     Microphones { mic: String, against: String },
     /// Only VB-Cable with the output buffer of Windows.
-    Cable,
+    Cable { buffer: Option<u32> },
 }
 
 /// `None` if there is anything wrong with the options.
 fn parse_latency(args: &[&str]) -> Option<LatencyTest> {
     match args {
-        ["--cable"] => Some(LatencyTest::Cable),
+        ["--cable"] => Some(LatencyTest::Cable { buffer: None }),
+        ["--cable", "--cable-buffer", frames] => Some(LatencyTest::Cable {
+            buffer: Some(parse_frames(frames)?),
+        }),
         ["--mic", mic, "--against", against] => Some(LatencyTest::Microphones {
             mic: (*mic).into(),
             against: (*against).into(),
@@ -204,6 +218,7 @@ fn latency(test: LatencyTest) -> Result<ExitCode> {
                 "not included: the microphone itself and the radio of a wireless headset, \
                  everything before Windows gets the sound"
             );
+            println!("holes in the sound at CABLE Output: {}", probes[1].holes());
             println!(
                 "underruns={} dropped={} overflows={} xruns={}",
                 status.underruns, status.dropped, status.overflows, status.xruns
@@ -219,17 +234,18 @@ fn latency(test: LatencyTest) -> Result<ExitCode> {
                 return Ok(ExitCode::FAILURE);
             }
         }
-        LatencyTest::Cable => {
+        LatencyTest::Cable { buffer } => {
             let input = find_cable_input(&devices).context("no CABLE Input")?;
             println!("Playing quiet noise into the cable for {LATENCY_SECONDS} seconds.");
             let output = Probe::record(cable_output()?)?;
-            let probes = record([Probe::play_noise(input)?, output], || {})?;
+            let probes = record([Probe::play_noise(input, buffer)?, output], || {})?;
             let Some(cable) = report("inside VB-Cable", &probes)? else {
                 return Ok(ExitCode::FAILURE);
             };
             let buffer_ms = probes[0].delivery_ms();
             println!("  output buffer of Windows before it: {buffer_ms:.1} ms");
             println!("  together: {:.1} ms", buffer_ms + cable.median_ms);
+            println!("holes in the sound at CABLE Output: {}", probes[1].holes());
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -502,6 +518,7 @@ mod tests {
             Some(EngineOptions {
                 mic: mic.map(Into::into),
                 target_ms,
+                cable_buffer: None,
             })
         };
         assert_eq!(parse_run(&[]), options(None, 20.0));
@@ -511,6 +528,12 @@ mod tests {
             options(Some("l80"), 5.0)
         );
         assert_eq!(parse_run(&["--buffer-ms", "100"]), options(None, 100.0));
+
+        let cable_buffer = |frames| parse_run(&["--cable-buffer", frames])?.cable_buffer;
+        assert_eq!(cable_buffer("480"), Some(480));
+        for bad in ["127", "4801", "abc"] {
+            assert_eq!(parse_run(&["--cable-buffer", bad]), None);
+        }
     }
 
     #[test]
@@ -519,6 +542,7 @@ mod tests {
             Some(LatencyTest::WholeWay(EngineOptions {
                 mic: Some("l80".into()),
                 target_ms,
+                cable_buffer: None,
             }))
         };
         assert_eq!(parse_latency(&["--mic", "l80"]), whole(20.0));
@@ -533,7 +557,12 @@ mod tests {
                 against: "realtek".into(),
             })
         );
-        assert_eq!(parse_latency(&["--cable"]), Some(LatencyTest::Cable));
+        let cable = |buffer| Some(LatencyTest::Cable { buffer });
+        assert_eq!(parse_latency(&["--cable"]), cable(None));
+        assert_eq!(
+            parse_latency(&["--cable", "--cable-buffer", "480"]),
+            cable(Some(480))
+        );
 
         let bad: [&[&str]; 7] = [
             &[],

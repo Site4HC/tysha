@@ -123,6 +123,10 @@ impl Recording {
         self.samples.extend_from_slice(samples);
     }
 
+    pub fn samples(&self) -> &[f32] {
+        &self.samples
+    }
+
     /// From the first sample to the end of the last one.
     pub fn span(&self) -> Option<Range<Duration>> {
         let &(start, _) = self.packets.first()?;

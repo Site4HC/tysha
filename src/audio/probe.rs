@@ -31,6 +31,10 @@ const STAMP_TOLERANCE_MS: f64 = 1.0;
 const RING_SECONDS: usize = 1;
 const RING_PACKETS: usize = 1000;
 
+/// Less than half a step of 24 bits.
+const SILENCE: f32 = 5e-8;
+const MIN_HOLE: usize = SAMPLE_RATE as usize / 1000;
+
 /// Loud enough to be found, quiet enough for whoever listens to the cable.
 const NOISE_AMPLITUDE: f32 = 0.05;
 
@@ -66,7 +70,7 @@ impl Probe {
         let channels = usize::from(format.channels);
         Self::start(format, true, |mut sound, mut packets| {
             Ok(open_device(device)?.build_input_stream(
-                stream_config(format),
+                stream_config(format, None),
                 move |interleaved: &[f32], info: &cpal::InputCallbackInfo| {
                     let mono = interleaved
                         .chunks_exact(channels)
@@ -84,7 +88,7 @@ impl Probe {
     }
 
     /// Plays noise into the cable.
-    pub fn play_noise(device: &DeviceInfo) -> Result<Self> {
+    pub fn play_noise(device: &DeviceInfo, buffer: Option<u32>) -> Result<Self> {
         let format = Format {
             sample_rate: SAMPLE_RATE,
             channels: known_format(device)?.channels,
@@ -93,7 +97,7 @@ impl Probe {
         Self::start(format, false, |mut sound, mut packets| {
             let mut seed = 1u32;
             Ok(open_device(device)?.build_output_stream(
-                stream_config(format),
+                stream_config(format, buffer),
                 move |interleaved: &mut [f32], info: &cpal::OutputCallbackInfo| {
                     let called = Instant::now();
                     let mut len = 0;
@@ -185,6 +189,11 @@ impl Probe {
         }
     }
 
+    /// Pieces of the sound that are missing at this point.
+    pub fn holes(&self) -> usize {
+        count_holes(self.by_callbacks.samples())
+    }
+
     pub fn has_good_stamps(&self) -> bool {
         // The first sample of a packet waits at least until the packet is full.
         let min_ms = if self.is_input {
@@ -261,6 +270,23 @@ fn summarize(mut delays_ms: Vec<f64>) -> Option<Summary> {
     })
 }
 
+/// Counts pieces of perfect silence of 1 ms and more inside the sound. A real microphone is
+/// never perfectly silent, so there a buffer has run dry, ours or one of Windows.
+fn count_holes(samples: &[f32]) -> usize {
+    let mut holes = 0;
+    // Before the first sound nothing is missing yet.
+    let mut silent = None;
+    for sample in samples {
+        if sample.abs() > SILENCE {
+            holes += usize::from(silent.is_some_and(|len| len >= MIN_HOLE));
+            silent = Some(0);
+        } else if let Some(len) = &mut silent {
+            *len += 1;
+        }
+    }
+    holes
+}
+
 /// A few strange values change it much less than the average.
 fn median(mut values: Vec<f64>) -> Option<f64> {
     values.sort_by(f64::total_cmp);
@@ -270,6 +296,30 @@ fn median(mut values: Vec<f64>) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn holes_are_counted() {
+        let sound = [0.001, -0.002, 0.0, 0.003].repeat(1_000);
+        let silence = |len| vec![0.0; len];
+
+        assert_eq!(count_holes(&sound), 0);
+        assert_eq!(count_holes(&[]), 0);
+        // Before the first sound and after the last one nothing is missing.
+        assert_eq!(
+            count_holes(&[silence(9_000), sound.clone(), silence(9_000)].concat()),
+            0
+        );
+        let holes = [
+            &sound[..],
+            &silence(480),
+            &sound,
+            &silence(48),
+            &sound,
+            &silence(20),
+            &sound,
+        ];
+        assert_eq!(count_holes(&holes.concat()), 2);
+    }
 
     #[test]
     fn impossible_time_stamps_are_noticed() {

@@ -44,6 +44,18 @@ pub struct EngineOptions {
     pub mic: Option<String>,
     /// How much sound waits in the buffers on average.
     pub target_ms: f64,
+    /// Size of the output buffer of Windows in frames, or whatever Windows likes best.
+    pub cable_buffer: Option<u32>,
+}
+
+impl Default for EngineOptions {
+    fn default() -> Self {
+        Self {
+            mic: None,
+            target_ms: DEFAULT_TARGET_MS,
+            cable_buffer: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -302,7 +314,7 @@ impl Session {
         let (mut mic_priority, mic_stats) = (None, stats.clone());
         let (mut cable_priority, cable_stats) = (None, stats.clone());
         let mic_stream = open_device(choice.mic)?.build_input_stream(
-            stream_config(mic_format),
+            stream_config(mic_format, None),
             move |sound: &[f32], _: &_| {
                 mic_priority
                     .get_or_insert_with(|| raise_priority(&mic_stats, AudioPriority::raise));
@@ -313,7 +325,7 @@ impl Session {
             None,
         )?;
         let cable_stream = open_device(choice.cable)?.build_output_stream(
-            stream_config(cable_format),
+            stream_config(cable_format, options.cable_buffer),
             move |sound: &mut [f32], _: &_| {
                 cable_priority
                     .get_or_insert_with(|| raise_priority(&cable_stats, AudioPriority::raise));
@@ -388,11 +400,11 @@ pub(super) fn open_device(info: &DeviceInfo) -> Result<Device> {
         .with_context(|| format!("{} is gone", info.name))
 }
 
-pub(super) fn stream_config(format: Format) -> StreamConfig {
+pub(super) fn stream_config(format: Format, buffer: Option<u32>) -> StreamConfig {
     StreamConfig {
         channels: format.channels,
         sample_rate: format.sample_rate,
-        buffer_size: BufferSize::Default,
+        buffer_size: buffer.map_or(BufferSize::Default, BufferSize::Fixed),
     }
 }
 
@@ -739,7 +751,7 @@ mod tests {
             Self::new(FakeBackend {
                 options: EngineOptions {
                     mic: mic.map(Into::into),
-                    target_ms: DEFAULT_TARGET_MS,
+                    ..EngineOptions::default()
                 },
                 devices: devices.into(),
                 panics: false,
@@ -1129,8 +1141,8 @@ mod tests {
     fn formats_of_the_devices_reach_the_setup() {
         let devices = [device(L80, 16_000), device(CABLE, 44_100)];
         let options = EngineOptions {
-            mic: None,
             target_ms: 25.0,
+            ..EngineOptions::default()
         };
         let choice = choose(&devices, &options).unwrap();
 
