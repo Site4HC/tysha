@@ -3,6 +3,7 @@
 pub mod denoiser;
 pub mod devices;
 pub mod drift;
+pub mod engine;
 pub mod framer;
 pub mod meter;
 pub mod offline;

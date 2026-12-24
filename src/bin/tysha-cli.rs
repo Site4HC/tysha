@@ -1,22 +1,28 @@
-//! Developer tool: lists sound devices, denoises WAV files and measures how fast the
-//! denoisers run on this computer.
+//! Developer tool: lists sound devices, sends the microphone to the cable, denoises WAV
+//! files and measures how fast the denoisers run on this computer.
 
 use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
-use std::time::Instant;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
 use df::tract::RuntimeParams;
 use tysha::audio::SAMPLE_RATE;
-use tysha::audio::denoiser::{DeepFilter, Denoiser, Rnnoise, WithStrength};
-use tysha::audio::devices::{self, DeviceInfo, Direction, find_cable_input, pick_microphone};
+use tysha::audio::denoiser::{DeepFilter, Denoiser, Passthrough, Rnnoise, WithStrength};
+use tysha::audio::devices::{
+    self, DeviceInfo, Direction, Format, find_cable_input, pick_microphone,
+};
+use tysha::audio::engine::{self, DEFAULT_TARGET_MS, EngineOptions, State, Status};
 use tysha::audio::framer::{FRAME_SIZE, Frame};
 use tysha::audio::offline::denoise_all;
 use tysha::audio::wav::{read_mono_48k, write_mono_48k};
 
 const USAGE: &str = "\
 Usage: tysha-cli devices
+       tysha-cli run [--mic <part of the name>] [--buffer-ms 5..100]
        tysha-cli denoise <in.wav> <out.wav> [--strength 0..100] [--engine df|rnnoise]
        tysha-cli bench";
 
@@ -31,6 +37,10 @@ fn main() -> Result<ExitCode> {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["bench"] => bench()?,
         ["devices"] => print!("{}", describe_devices(&devices::list()?)),
+        ["run", ref options @ ..] => match parse_run(options) {
+            Some(options) => run(options),
+            None => return Ok(print_usage()),
+        },
         ["denoise", ref options @ ..] => match parse_denoise(options) {
             Some(options) => denoise(&options)?,
             None => return Ok(print_usage()),
@@ -43,6 +53,80 @@ fn main() -> Result<ExitCode> {
 fn print_usage() -> ExitCode {
     eprintln!("{USAGE}");
     ExitCode::from(2)
+}
+
+/// `None` if there is anything wrong with the options.
+fn parse_run(args: &[&str]) -> Option<EngineOptions> {
+    let mut mic = None;
+    let mut target_ms = DEFAULT_TARGET_MS;
+
+    let mut args = args.iter();
+    while let Some(&arg) = args.next() {
+        let value = *args.next()?;
+        match arg {
+            "--mic" => mic = Some(value.into()),
+            "--buffer-ms" => {
+                let ms = value.parse::<u8>().ok();
+                target_ms = ms.filter(|ms| (5..=100).contains(ms))?.into();
+            }
+            _ => return None,
+        }
+    }
+    Some(EngineOptions { mic, target_ms })
+}
+
+/// Works until Ctrl+C.
+fn run(options: EngineOptions) {
+    let engine = engine::Engine::start(options, Arc::new(|| Ok(Box::new(Passthrough))));
+    let mut shown = None;
+    loop {
+        thread::sleep(Duration::from_secs(1));
+        let status = engine.status();
+        if shown.as_ref() != Some(&status.state) {
+            println!("{}", describe_state(&status.state));
+            shown = Some(status.state.clone());
+        }
+        if matches!(status.state, State::Running { .. }) {
+            println!("{}", describe_status(&status));
+        }
+    }
+}
+
+fn describe_state(state: &State) -> String {
+    match state {
+        State::Waiting { reason } => format!("waiting: {reason}"),
+        State::Running {
+            mic,
+            format,
+            instead_of,
+        } => {
+            let note = instead_of
+                .as_ref()
+                .map(|default| format!(" ({default} is the default, but it is virtual)"));
+            format!(
+                "microphone: {mic}, {}{}",
+                describe_format(*format),
+                note.unwrap_or_default()
+            )
+        }
+    }
+}
+
+fn describe_status(status: &Status) -> String {
+    format!(
+        "rms={:.1} peak={:.1} dBFS waiting={:.1}ms drift={:+.0}ppm underruns={} overruns={}",
+        status.level.rms_db,
+        status.level.peak_db,
+        status.waiting_ms,
+        // The sound is used up as much faster as the clock of the microphone is fast.
+        -status.correction_ppm,
+        status.underruns,
+        status.overruns
+    )
+}
+
+fn describe_format(format: Format) -> String {
+    format!("{} Hz, {} ch", format.sample_rate, format.channels)
 }
 
 enum Engine {
@@ -138,7 +222,7 @@ fn describe_devices(devices: &[DeviceInfo]) -> String {
 
 fn describe_device(device: &DeviceInfo) -> String {
     let format = match device.format {
-        Some(format) => format!("{} Hz, {} ch", format.sample_rate, format.channels),
+        Some(format) => describe_format(format),
         None => "unknown format".into(),
     };
     let is_input = device.direction == Direction::Input;
@@ -272,7 +356,74 @@ fn noise_frames(count: usize) -> Vec<Frame> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tysha::audio::devices::Format;
+    use tysha::audio::meter::Level;
+
+    #[test]
+    fn run_options_are_parsed() {
+        let options = |mic: Option<&str>, target_ms| {
+            Some(EngineOptions {
+                mic: mic.map(Into::into),
+                target_ms,
+            })
+        };
+        assert_eq!(parse_run(&[]), options(None, 20.0));
+        assert_eq!(parse_run(&["--mic", "l80"]), options(Some("l80"), 20.0));
+        assert_eq!(
+            parse_run(&["--buffer-ms", "5", "--mic", "l80"]),
+            options(Some("l80"), 5.0)
+        );
+        assert_eq!(parse_run(&["--buffer-ms", "100"]), options(None, 100.0));
+    }
+
+    #[test]
+    fn status_is_one_line() {
+        let status = Status {
+            state: State::Waiting {
+                reason: String::new(),
+            },
+            level: Level {
+                rms_db: -32.14,
+                peak_db: -18.35,
+            },
+            waiting_ms: 19.84,
+            // The sound is used up faster, so the clock of the microphone is fast.
+            correction_ppm: -41.8,
+            underruns: 1,
+            overruns: 2,
+        };
+        assert_eq!(
+            describe_status(&status),
+            "rms=-32.1 peak=-18.4 dBFS waiting=19.8ms drift=+42ppm underruns=1 overruns=2"
+        );
+    }
+
+    #[test]
+    fn state_names_the_microphone_or_the_problem() {
+        let mut state = State::Running {
+            mic: "Realtek".into(),
+            format: Format {
+                sample_rate: 48_000,
+                channels: 2,
+            },
+            instead_of: None,
+        };
+        assert_eq!(
+            describe_state(&state),
+            "microphone: Realtek, 48000 Hz, 2 ch"
+        );
+        if let State::Running { instead_of, .. } = &mut state {
+            *instead_of = Some("Sonar".into());
+        }
+        assert_eq!(
+            describe_state(&state),
+            "microphone: Realtek, 48000 Hz, 2 ch (Sonar is the default, but it is virtual)"
+        );
+        let reason = "it is gone".into();
+        assert_eq!(
+            describe_state(&State::Waiting { reason }),
+            "waiting: it is gone"
+        );
+    }
 
     fn device(direction: Direction, name: &str, driver: &str, is_default: bool) -> DeviceInfo {
         DeviceInfo {

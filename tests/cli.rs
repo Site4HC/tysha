@@ -80,6 +80,18 @@ fn bad_options_print_usage() {
         assert_prints_usage(&[&["denoise", VOICE, out], options].concat());
     }
     assert_prints_usage(&["denoise"]);
+    let bad_run_options: [&[&str]; 7] = [
+        &["--mic"],
+        &["--buffer-ms"],
+        &["--buffer-ms", "4"],
+        &["--buffer-ms", "101"],
+        &["--buffer-ms", "abc"],
+        &["--foo"],
+        &["l80"],
+    ];
+    for options in bad_run_options {
+        assert_prints_usage(&[&["run"], options].concat());
+    }
     assert_prints_usage(&["denoise", VOICE]);
     assert!(!Path::new(out).exists());
 }

@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use tysha::audio::denoiser::Passthrough;
 use tysha::audio::devices::Format;
+use tysha::audio::meter::Level;
 use tysha::audio::pipeline::{CableReader, MicWriter, Pipeline, Setup, Stats, connect};
 
 const MS: i64 = 1_000_000;
@@ -396,4 +397,23 @@ fn large_requests_of_the_cable_are_not_underruns() {
 
     assert!(started);
     assert_eq!((stats.underruns(), stats.overruns()), (0, 0));
+}
+
+#[test]
+fn level_is_silence_before_any_sound() {
+    assert_eq!(Stats::default().level(), Level::SILENCE);
+}
+
+/// Some microphones start with everything they have collected while opening. Nothing was
+/// playing yet, so nobody can hear that a part of it is gone.
+#[test]
+fn burst_at_the_start_is_not_an_overrun() {
+    let mut simulation = Simulation::new(mono(48_000), 20.0);
+    simulation.writer.write(&[0.0; 150 * 48]);
+    simulation.run(2 * SECOND);
+    assert_eq!(simulation.glitches(), (0, 0));
+
+    simulation.run(SECOND);
+    let waiting_ms = simulation.stats.waiting_ms();
+    assert!((waiting_ms - 20.0).abs() <= 5.0, "{waiting_ms} ms waiting");
 }

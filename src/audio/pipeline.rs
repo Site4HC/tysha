@@ -53,7 +53,6 @@ pub struct Setup {
 }
 
 /// What the threads tell about themselves. Outlives reconnects, so the counters only grow.
-#[derive(Default)]
 pub struct Stats {
     underruns: AtomicU64,
     overruns: AtomicU64,
@@ -73,6 +72,21 @@ impl AtomicF32 {
 
     fn set(&self, value: f32) {
         self.0.store(value.to_bits(), Relaxed);
+    }
+}
+
+impl Default for Stats {
+    fn default() -> Self {
+        let stats = Self {
+            underruns: AtomicU64::default(),
+            overruns: AtomicU64::default(),
+            waiting_ms: AtomicF32::default(),
+            correction_ppm: AtomicF32::default(),
+            rms_db: AtomicF32::default(),
+            peak_db: AtomicF32::default(),
+        };
+        stats.set_level(Level::SILENCE);
+        stats
     }
 }
 
@@ -104,7 +118,12 @@ impl Stats {
         }
     }
 
-    fn count_overrun(&self) {
+    fn set_level(&self, level: Level) {
+        self.rms_db.set(level.rms_db);
+        self.peak_db.set(level.peak_db);
+    }
+
+    pub(super) fn count_overrun(&self) {
         self.overruns.fetch_add(1, Relaxed);
     }
 }
@@ -200,6 +219,9 @@ impl CableReader {
             interleaved.fill(0.0);
             return;
         }
+        if self.playing && too_much {
+            self.stats.count_overrun();
+        }
         if !self.playing || too_much {
             // What is left after this read stays in whole frames, because frames is how
             // the sound comes and goes. A part of a frame would wait here forever and only
@@ -214,9 +236,6 @@ impl CableReader {
             self.ring.skip(rest - keep);
             self.playing = true;
             self.starts.fetch_add(1, Relaxed);
-        }
-        if too_much {
-            self.stats.count_overrun();
         }
 
         // Mono first, then spread over the channels from the end.
@@ -379,9 +398,7 @@ impl Pipeline {
         }
         self.frames_since_report = 0;
         let stats = &self.ends.stats;
-        let level = self.meter.take();
-        stats.rms_db.set(level.rms_db);
-        stats.peak_db.set(level.peak_db);
+        stats.set_level(self.meter.take());
         if let Some(waiting_ms) = self.waiting_for_report.take() {
             stats.waiting_ms.set(waiting_ms as f32);
         }
