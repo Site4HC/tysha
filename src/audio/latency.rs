@@ -4,7 +4,7 @@
 //! So two recordings can be lined up in time, and the shift at which they look most alike
 //! is the latency between them. The recordings stay in memory.
 
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -19,6 +19,12 @@ const MAX_RIVAL: f32 = 0.95;
 /// Shifts this close to the best one are the same peak.
 const PEAK_WIDTH: isize = SAMPLE_RATE as isize / 1000;
 
+/// How many samples become one in the short copies.
+const BLOCK: usize = 8;
+
+/// Time stamps jump a little. A larger jump means that sound was lost.
+const MAX_JUMP: Duration = Duration::from_millis(5);
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Delay {
     /// At 48 kHz. Negative if `late` is actually early.
@@ -29,12 +35,70 @@ pub struct Delay {
 
 /// Finds how many samples `late` is behind `reference`. `None` if they have nothing in
 /// common, or if several shifts are equally good, like for a steady tone.
-pub fn find_delay(
-    _reference: &[f32],
-    _late: &[f32],
-    _lags: RangeInclusive<isize>,
-) -> Option<Delay> {
-    None
+pub fn find_delay(reference: &[f32], late: &[f32], lags: RangeInclusive<isize>) -> Option<Delay> {
+    // Every shift is tried on short copies, because on full recordings that takes minutes.
+    // Then only the shifts next to the best one are tried on the full ones.
+    let short = |sound: &[f32]| -> Vec<f32> {
+        let (blocks, _) = sound.as_chunks::<BLOCK>();
+        blocks.iter().map(|block| block.iter().sum()).collect()
+    };
+    let block = BLOCK as isize;
+    let coarse_lags = lags.start().div_euclid(block)..=lags.end().div_euclid(block) + 1;
+    let coarse = similarities(&short(reference), &short(late), coarse_lags)?;
+    let best = best(&coarse)?;
+    let is_rival = |delay: &Delay| {
+        (delay.samples - best.samples).abs() * block > PEAK_WIDTH
+            && delay.similarity > MAX_RIVAL * best.similarity
+    };
+    if best.similarity < MIN_SIMILARITY || coarse.iter().any(is_rival) {
+        return None;
+    }
+
+    let center = best.samples * block;
+    let near = (center - 2 * block).max(*lags.start())..=(center + 2 * block).min(*lags.end());
+    let fine = similarities(reference, late, near)?;
+    self::best(&fine)
+}
+
+fn best(delays: &[Delay]) -> Option<Delay> {
+    let by_similarity = |a: &&Delay, b: &&Delay| a.similarity.total_cmp(&b.similarity);
+    delays.iter().max_by(by_similarity).copied()
+}
+
+/// Compares the same part of `late` with `reference` at every shift. `None` if the
+/// recordings are too short for that.
+fn similarities(
+    reference: &[f32],
+    late: &[f32],
+    lags: RangeInclusive<isize>,
+) -> Option<Vec<Delay>> {
+    let len = reference.len().min(late.len()) as isize;
+    let from = (*lags.end()).max(0);
+    let to = len + (*lags.start()).min(0);
+    if to - from < len / 4 || to <= from {
+        return None;
+    }
+    let late = &late[from as usize..to as usize];
+    let late_energy = energy(late);
+    let compare = |lag: isize| {
+        let reference = &reference[(from - lag) as usize..(to - lag) as usize];
+        let dot: f32 = reference.iter().zip(late).map(|(a, b)| a * b).sum();
+        let similarity = dot / (energy(reference) * late_energy).sqrt();
+        Delay {
+            samples: lag,
+            // Silence gives 0 / 0.
+            similarity: if similarity.is_finite() {
+                similarity
+            } else {
+                0.0
+            },
+        }
+    };
+    Some(lags.map(compare).collect())
+}
+
+fn energy(sound: &[f32]) -> f32 {
+    sound.iter().map(|s| s * s).sum()
 }
 
 /// Mono sound together with the time of every packet.
@@ -59,9 +123,38 @@ impl Recording {
         self.samples.extend_from_slice(samples);
     }
 
+    /// From the first sample to the end of the last one.
+    pub fn span(&self) -> Option<Range<Duration>> {
+        let &(start, _) = self.packets.first()?;
+        let &(last, index) = self.packets.last()?;
+        let rest = (self.samples.len() - index) as f64 / f64::from(self.sample_rate);
+        Some(start..last + Duration::from_secs_f64(rest))
+    }
+
     /// The part that starts at `start`, at 48 kHz. `None` if it was not recorded.
-    pub fn cut(&self, _start: Duration, _length: Duration) -> Result<Option<Vec<f32>>> {
-        Ok(None)
+    pub fn cut(&self, start: Duration, length: Duration) -> Result<Option<Vec<f32>>> {
+        let rate = f64::from(self.sample_rate);
+        let first = self.packets.partition_point(|&(time, _)| time <= start);
+        let end = self
+            .packets
+            .partition_point(|&(time, _)| time < start + length);
+        let Some(&(packet_time, packet_start)) = first.checked_sub(1).map(|i| &self.packets[i])
+        else {
+            return Ok(None);
+        };
+        let is_whole = self.packets[first - 1..end].windows(2).all(|pair| {
+            let expected = Duration::from_secs_f64((pair[1].1 - pair[0].1) as f64 / rate);
+            (pair[1].0 - pair[0].0).abs_diff(expected) <= MAX_JUMP
+        });
+        let from = packet_start + ((start - packet_time).as_secs_f64() * rate).round() as usize;
+        let to = from + (length.as_secs_f64() * rate).round() as usize;
+        let Some(samples) = self.samples.get(from..to).filter(|_| is_whole) else {
+            return Ok(None);
+        };
+        if self.sample_rate == SAMPLE_RATE {
+            return Ok(Some(samples.to_vec()));
+        }
+        resample_to_48k(samples, self.sample_rate).map(Some)
     }
 }
 
@@ -158,7 +251,10 @@ mod tests {
         assert_eq!(cut(4.9), None);
         assert_eq!(cut(5.6), None);
         let empty = Recording::new(48_000);
-        assert_eq!(empty.cut(Duration::ZERO, Duration::from_secs(1)).unwrap(), None);
+        assert_eq!(
+            empty.cut(Duration::ZERO, Duration::from_secs(1)).unwrap(),
+            None
+        );
     }
 
     /// Lost sound leaves a hole. A window over it would give a wrong latency.

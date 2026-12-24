@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use df::tract::RuntimeParams;
 use tracing_appender::non_blocking::WorkerGuard;
 use tysha::audio::SAMPLE_RATE;
@@ -17,12 +17,17 @@ use tysha::audio::devices::{self, DeviceInfo, Direction, find_cable_input, pick_
 use tysha::audio::engine::{self, DEFAULT_TARGET_MS, EngineOptions, State};
 use tysha::audio::framer::{FRAME_SIZE, Frame};
 use tysha::audio::offline::denoise_all;
+use tysha::audio::pipeline::resampler_delay_ms;
+use tysha::audio::probe::{Probe, Summary, compare};
 use tysha::audio::wav::{read_mono_48k, write_mono_48k};
 use tysha::logging;
 
 const USAGE: &str = "\
 Usage: tysha-cli devices
        tysha-cli run [--mic <part of the name>] [--buffer-ms 5..100]
+       tysha-cli latency --mic <part of the name> [--buffer-ms 5..100]
+       tysha-cli latency --mic <part of the name> --against <part of the name>
+       tysha-cli latency --cable
        tysha-cli denoise <in.wav> <out.wav> [--strength 0..100] [--engine df|rnnoise]
        tysha-cli bench";
 
@@ -39,6 +44,10 @@ fn main() -> Result<ExitCode> {
         ["devices"] => print!("{}", describe_devices(&devices::list()?)),
         ["run", ref options @ ..] => match parse_run(options) {
             Some(options) => run(options),
+            None => return Ok(print_usage()),
+        },
+        ["latency", ref options @ ..] => match parse_latency(options) {
+            Some(test) => return latency(test),
             None => return Ok(print_usage()),
         },
         ["denoise", ref options @ ..] => match parse_denoise(options) {
@@ -111,6 +120,140 @@ fn run(options: EngineOptions) {
             println!("{status}");
         }
     }
+}
+
+#[derive(Debug, PartialEq)]
+enum LatencyTest {
+    /// From the microphone through Tysha to CABLE Output.
+    WholeWay(EngineOptions),
+    /// How much later one microphone hears the same sound than another.
+    Microphones { mic: String, against: String },
+    /// Only VB-Cable with the output buffer of Windows.
+    Cable,
+}
+
+/// `None` if there is anything wrong with the options.
+fn parse_latency(args: &[&str]) -> Option<LatencyTest> {
+    match args {
+        ["--cable"] => Some(LatencyTest::Cable),
+        ["--mic", mic, "--against", against] => Some(LatencyTest::Microphones {
+            mic: (*mic).into(),
+            against: (*against).into(),
+        }),
+        _ => {
+            let options = parse_run(args)?;
+            options
+                .mic
+                .is_some()
+                .then_some(LatencyTest::WholeWay(options))
+        }
+    }
+}
+
+const LATENCY_SECONDS: u64 = 24;
+/// The model looks this far ahead. Collecting a frame is already a part of the measurement.
+const MODEL_LOOKAHEAD_MS: f64 = 30.0;
+
+fn latency(test: LatencyTest) -> Result<ExitCode> {
+    let devices = devices::list()?;
+    let cable_output = || {
+        let mut inputs = devices.iter().filter(|d| d.direction == Direction::Input);
+        let cable = inputs.find(|device| device.is_vb_cable());
+        cable.context("no CABLE Output, install VB-Cable from https://vb-audio.com/Cable/")
+    };
+    match test {
+        LatencyTest::WholeWay(options) => {
+            let mic = pick_microphone(&devices, options.mic.as_deref())?.mic;
+            let engine = engine::Engine::start(options, Arc::new(|| Ok(Box::new(Passthrough))));
+            println!("Speak or clap for {LATENCY_SECONDS} seconds.");
+            let mut waiting_ms = Vec::new();
+            let probes = [Probe::record(mic)?, Probe::record(cable_output()?)?];
+            let probes = record(probes, || {
+                let status = engine.status();
+                if let State::Running { .. } = status.state {
+                    waiting_ms.push(f64::from(status.waiting_ms));
+                }
+            })?;
+            let status = engine.status();
+            ensure!(!waiting_ms.is_empty(), "{}", status.state);
+
+            // The first seconds are not typical yet.
+            let settled = &waiting_ms[waiting_ms.len() / 4..];
+            let buffers_ms = settled.iter().sum::<f64>() / settled.len() as f64;
+            let mic_rate = mic.format.map_or(SAMPLE_RATE, |format| format.sample_rate);
+            let Some(whole) = report("microphone -> CABLE Output", &probes)? else {
+                return Ok(ExitCode::FAILURE);
+            };
+            let resampler_ms = resampler_delay_ms(mic_rate);
+            // The first sample of a packet waits for the whole packet, the last one does not.
+            let mic_ms = probes[0].delivery_ms() - probes[0].packet_ms() / 2.0;
+            let rest_ms = whole.median_ms - mic_ms - buffers_ms - resampler_ms;
+            println!("  microphone to our callback:    {mic_ms:5.1} ms");
+            println!("  our buffers:                   {buffers_ms:5.1} ms");
+            println!("  resampler:                     {resampler_ms:5.1} ms");
+            println!("  output of Windows and VB-Cable:{rest_ms:5.1} ms");
+            println!(
+                "with the neural network about {:.0} ms, the limit is 80",
+                whole.median_ms + MODEL_LOOKAHEAD_MS
+            );
+            println!(
+                "underruns={} dropped={} overflows={} xruns={}",
+                status.underruns, status.dropped, status.overflows, status.xruns
+            );
+        }
+        LatencyTest::Microphones { mic, against } => {
+            let mic = pick_microphone(&devices, Some(&mic))?.mic;
+            let against = pick_microphone(&devices, Some(&against))?.mic;
+            println!("Put both microphones side by side and clap for {LATENCY_SECONDS} seconds.");
+            let probes = record([Probe::record(against)?, Probe::record(mic)?], || {})?;
+            let what = format!("{} after {}", mic.name, against.name);
+            if report(&what, &probes)?.is_none() {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
+        LatencyTest::Cable => {
+            let input = find_cable_input(&devices).context("no CABLE Input")?;
+            println!("Playing quiet noise into the cable for {LATENCY_SECONDS} seconds.");
+            let output = Probe::record(cable_output()?)?;
+            let probes = record([Probe::play_noise(input)?, output], || {})?;
+            let Some(cable) = report("inside VB-Cable", &probes)? else {
+                return Ok(ExitCode::FAILURE);
+            };
+            let buffer_ms = probes[0].delivery_ms();
+            println!("  output buffer of Windows before it: {buffer_ms:.1} ms");
+            println!("  together: {:.1} ms", buffer_ms + cable.median_ms);
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Records for the whole time and calls `watch` ten times a second.
+fn record(mut probes: [Probe; 2], mut watch: impl FnMut()) -> Result<[Probe; 2]> {
+    let start = Instant::now();
+    while start.elapsed().as_secs() < LATENCY_SECONDS {
+        thread::sleep(Duration::from_millis(100));
+        probes.iter_mut().for_each(Probe::collect);
+        watch();
+    }
+    for probe in &probes {
+        probe.stop()?;
+    }
+    Ok(probes)
+}
+
+fn report(what: &str, [reference, late]: &[Probe; 2]) -> Result<Option<Summary>> {
+    if !reference.has_good_stamps() || !late.has_good_stamps() {
+        println!("note: a driver gives wrong time stamps, so this is exact only to about 10 ms");
+    }
+    let summary = compare(reference.recording(), late.recording())?;
+    match &summary {
+        Some(summary) => println!(
+            "{what}: {:.1} ms ({:.1} to {:.1}, {} good windows)",
+            summary.median_ms, summary.min_ms, summary.max_ms, summary.good_windows
+        ),
+        None => println!("{what}: too little sound to compare, be louder"),
+    }
+    Ok(summary)
 }
 
 enum Engine {
@@ -360,6 +503,42 @@ mod tests {
             options(Some("l80"), 5.0)
         );
         assert_eq!(parse_run(&["--buffer-ms", "100"]), options(None, 100.0));
+    }
+
+    #[test]
+    fn latency_options_are_parsed() {
+        let whole = |target_ms| {
+            Some(LatencyTest::WholeWay(EngineOptions {
+                mic: Some("l80".into()),
+                target_ms,
+            }))
+        };
+        assert_eq!(parse_latency(&["--mic", "l80"]), whole(20.0));
+        assert_eq!(
+            parse_latency(&["--mic", "l80", "--buffer-ms", "60"]),
+            whole(60.0)
+        );
+        assert_eq!(
+            parse_latency(&["--mic", "l80", "--against", "realtek"]),
+            Some(LatencyTest::Microphones {
+                mic: "l80".into(),
+                against: "realtek".into(),
+            })
+        );
+        assert_eq!(parse_latency(&["--cable"]), Some(LatencyTest::Cable));
+
+        let bad: [&[&str]; 7] = [
+            &[],
+            &["--mic"],
+            &["--against", "realtek"],
+            &["--cable", "--mic", "l80"],
+            &["--mic", "l80", "--against"],
+            &["--mic", "l80", "--against", "realtek", "--buffer-ms", "20"],
+            &["--mic", "l80", "--buffer-ms", "4"],
+        ];
+        for options in bad {
+            assert_eq!(parse_latency(options), None, "{options:?}");
+        }
     }
 
     #[test]

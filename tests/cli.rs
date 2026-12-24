@@ -92,6 +92,7 @@ fn bad_options_print_usage() {
     for options in bad_run_options {
         assert_prints_usage(&[&["run"], options].concat());
     }
+    assert_prints_usage(&["latency"]);
     assert_prints_usage(&["denoise", VOICE]);
     assert!(!Path::new(out).exists());
 }

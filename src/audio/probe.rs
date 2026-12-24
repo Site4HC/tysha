@@ -2,7 +2,7 @@
 //! The sound stays in memory and is gone when the measurement ends.
 
 use std::ops::RangeInclusive;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use cpal::traits::{DeviceTrait, StreamTrait};
@@ -24,7 +24,7 @@ const LAGS: RangeInclusive<isize> = -2_400..=14_400;
 /// Fewer good windows than this prove nothing.
 const MIN_WINDOWS: usize = 5;
 /// No driver holds sound back for longer than this, so such a time stamp is wrong.
-const MAX_DELIVERY: Duration = Duration::from_millis(200);
+const MAX_DELIVERY_MS: f64 = 200.0;
 
 /// Space for a second of sound: `collect` is called much more often.
 const RING_SECONDS: usize = 1;
@@ -35,10 +35,10 @@ const NOISE_AMPLITUDE: f32 = 0.05;
 
 #[derive(Clone, Copy)]
 struct Packet {
-    /// When Windows recorded or got the first sample.
-    time: Duration,
-    /// How long the packet needed from there to the callback, or from the callback to there.
-    delivery: Duration,
+    /// When Windows says that the first sample was recorded or will be played.
+    stamp: Duration,
+    /// When our callback was called.
+    called: Instant,
     len: usize,
 }
 
@@ -47,8 +47,13 @@ pub struct Probe {
     stream: Stream,
     sound: HeapCons<f32>,
     packets: HeapCons<Packet>,
-    pub recording: Recording,
-    deliveries: Vec<Duration>,
+    /// The same moment on the clock of the time stamps and on ours.
+    clock: (Duration, Instant),
+    is_input: bool,
+    by_stamps: Recording,
+    by_callbacks: Recording,
+    /// From the time stamp to the callback, or from the callback to the time stamp.
+    deliveries_ms: Vec<f64>,
     longest_packet: usize,
     sample_rate: u32,
 }
@@ -58,19 +63,17 @@ impl Probe {
     pub fn record(device: &DeviceInfo) -> Result<Self> {
         let format = known_format(device)?;
         let channels = usize::from(format.channels);
-        Self::start(format, |mut sound, mut packets| {
+        Self::start(format, true, |mut sound, mut packets| {
             Ok(open_device(device)?.build_input_stream(
                 stream_config(format),
                 move |interleaved: &[f32], info: &cpal::InputCallbackInfo| {
                     let mono = interleaved
                         .chunks_exact(channels)
                         .map(|frame| frame.iter().sum::<f32>() / frame.len() as f32);
-                    let len = sound.push_iter(mono);
-                    let stamp = info.timestamp();
                     let _ = packets.try_push(Packet {
-                        time: since_start(stamp.capture),
-                        delivery: stamp.callback.saturating_duration_since(stamp.capture),
-                        len,
+                        stamp: since_start(info.timestamp().capture),
+                        called: Instant::now(),
+                        len: sound.push_iter(mono),
                     });
                 },
                 |_| {},
@@ -79,18 +82,19 @@ impl Probe {
         })
     }
 
-    /// Plays noise into the cable. The time of a packet is when it was handed to Windows.
+    /// Plays noise into the cable.
     pub fn play_noise(device: &DeviceInfo) -> Result<Self> {
         let format = Format {
             sample_rate: SAMPLE_RATE,
             channels: known_format(device)?.channels,
         };
         let channels = usize::from(format.channels);
-        Self::start(format, |mut sound, mut packets| {
+        Self::start(format, false, |mut sound, mut packets| {
             let mut seed = 1u32;
             Ok(open_device(device)?.build_output_stream(
                 stream_config(format),
                 move |interleaved: &mut [f32], info: &cpal::OutputCallbackInfo| {
+                    let called = Instant::now();
                     let mut len = 0;
                     for frame in interleaved.chunks_exact_mut(channels) {
                         // xorshift32
@@ -101,10 +105,9 @@ impl Probe {
                         frame.fill(sample * NOISE_AMPLITUDE);
                         len += usize::from(sound.try_push(frame[0]).is_ok());
                     }
-                    let stamp = info.timestamp();
                     let _ = packets.try_push(Packet {
-                        time: since_start(stamp.callback),
-                        delivery: stamp.playback.saturating_duration_since(stamp.callback),
+                        stamp: since_start(info.timestamp().playback),
+                        called,
                         len,
                     });
                 },
@@ -116,6 +119,7 @@ impl Probe {
 
     fn start(
         format: Format,
+        is_input: bool,
         open: impl FnOnce(HeapProd<f32>, HeapProd<Packet>) -> Result<Stream>,
     ) -> Result<Self> {
         let rate = format.sample_rate as usize;
@@ -124,11 +128,14 @@ impl Probe {
         let stream = open(sound_in, packets_in)?;
         stream.play()?;
         Ok(Self {
+            clock: (since_start(stream.now()), Instant::now()),
+            is_input,
             stream,
             sound,
             packets,
-            recording: Recording::new(format.sample_rate),
-            deliveries: Vec::new(),
+            by_stamps: Recording::new(format.sample_rate),
+            by_callbacks: Recording::new(format.sample_rate),
+            deliveries_ms: Vec::new(),
             longest_packet: 0,
             sample_rate: format.sample_rate,
         })
@@ -139,8 +146,25 @@ impl Probe {
         while let Some(packet) = self.packets.try_pop() {
             let mut samples = vec![0.0; packet.len];
             self.sound.pop_slice(&mut samples);
-            self.recording.push(packet.time, &samples);
-            self.deliveries.push(packet.delivery);
+            let (clock, instant) = self.clock;
+            // The first packets are older than `clock`.
+            let called = if packet.called >= instant {
+                clock + (packet.called - instant)
+            } else {
+                clock.saturating_sub(instant - packet.called)
+            };
+            let length = Duration::from_secs_f64(packet.len as f64 / f64::from(self.sample_rate));
+            // The last sample of a packet cannot come later than the callback.
+            let recorded = called.saturating_sub(length);
+            self.by_callbacks
+                .push(if self.is_input { recorded } else { called }, &samples);
+            self.by_stamps.push(packet.stamp, &samples);
+            let delivery_ms = (called.as_secs_f64() - packet.stamp.as_secs_f64()) * 1000.0;
+            self.deliveries_ms.push(if self.is_input {
+                delivery_ms
+            } else {
+                -delivery_ms
+            });
             self.longest_packet = self.longest_packet.max(packet.len);
         }
     }
@@ -149,20 +173,39 @@ impl Probe {
         Ok(self.stream.pause()?)
     }
 
-    /// How long an average sample waits between Windows and the callback. The first sample
-    /// of a packet waits the longest, the last one not at all.
-    pub fn delivery_ms(&self) -> f64 {
-        let sum: Duration = self.deliveries.iter().sum();
-        let mean_ms = sum.as_secs_f64() * 1000.0 / self.deliveries.len().max(1) as f64;
-        let packet_ms = self.longest_packet as f64 * 1000.0 / f64::from(self.sample_rate);
-        (mean_ms - packet_ms / 2.0).max(0.0)
+    /// Lined up by the time stamps of the driver, or by our callbacks if those are wrong.
+    /// The callbacks are less exact and cannot see what happens before Windows.
+    pub fn recording(&self) -> &Recording {
+        if self.has_good_stamps() {
+            &self.by_stamps
+        } else {
+            &self.by_callbacks
+        }
     }
 
-    /// The driver gives believable time stamps.
-    pub fn has_good_time(&self) -> bool {
-        let is_good = |d: &Duration| !d.is_zero() && *d < MAX_DELIVERY;
-        self.deliveries.iter().filter(|d| is_good(d)).count() * 10 >= self.deliveries.len() * 9
+    pub fn has_good_stamps(&self) -> bool {
+        are_possible(&self.deliveries_ms)
     }
+
+    /// How long the first sample of a packet needs between Windows and the callback.
+    pub fn delivery_ms(&self) -> f64 {
+        if self.has_good_stamps() {
+            self.deliveries_ms.iter().sum::<f64>() / self.deliveries_ms.len() as f64
+        } else {
+            self.packet_ms()
+        }
+    }
+
+    pub fn packet_ms(&self) -> f64 {
+        self.longest_packet as f64 * 1000.0 / f64::from(self.sample_rate)
+    }
+}
+
+/// Sound cannot come before it was recorded, or be played before it was given.
+fn are_possible(deliveries_ms: &[f64]) -> bool {
+    let is_possible = |ms: &&f64| (0.0..MAX_DELIVERY_MS).contains(*ms);
+    let possible = deliveries_ms.iter().filter(is_possible).count();
+    possible > 0 && possible * 10 >= deliveries_ms.len() * 9
 }
 
 fn since_start(instant: StreamInstant) -> Duration {
@@ -196,13 +239,32 @@ pub fn compare(reference: &Recording, late: &Recording) -> Result<Option<Summary
     Ok(summarize(delays_ms))
 }
 
-fn summarize(_delays_ms: Vec<f64>) -> Option<Summary> {
-    None
+fn summarize(mut delays_ms: Vec<f64>) -> Option<Summary> {
+    if delays_ms.len() < MIN_WINDOWS {
+        return None;
+    }
+    delays_ms.sort_by(f64::total_cmp);
+    Some(Summary {
+        median_ms: delays_ms[delays_ms.len() / 2],
+        min_ms: delays_ms[0],
+        max_ms: delays_ms[delays_ms.len() - 1],
+        good_windows: delays_ms.len(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn impossible_time_stamps_are_noticed() {
+        assert!(are_possible(&[10.0, 11.0, 0.5]));
+        // One strange packet at the start is normal.
+        assert!(are_possible(&[&[-3.0][..], &[10.0; 20]].concat()));
+        assert!(!are_possible(&[-3.0; 20]));
+        assert!(!are_possible(&[5_000.0; 20]));
+        assert!(!are_possible(&[]));
+    }
 
     #[test]
     fn summary_needs_enough_windows() {
@@ -250,7 +312,10 @@ mod tests {
         let too_short = record(latency, 5 * 48_000);
         let nothing = Recording::new(48_000);
         for late in [too_short, nothing] {
-            assert_eq!(compare(&record(Duration::ZERO, sound.len()), &late).unwrap(), None);
+            assert_eq!(
+                compare(&record(Duration::ZERO, sound.len()), &late).unwrap(),
+                None
+            );
         }
     }
 }

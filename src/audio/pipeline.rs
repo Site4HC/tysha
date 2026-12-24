@@ -35,6 +35,11 @@ const MAX_EXTRA_MS: usize = 30;
 /// samples of the microphone.
 const FILTER_LEN: usize = 64;
 
+/// How much later the sound comes out of the resampler.
+pub fn resampler_delay_ms(mic_rate: u32) -> f64 {
+    FILTER_LEN as f64 / 2.0 * 1000.0 / f64::from(mic_rate)
+}
+
 /// Absurd samples from a driver would stay in the filters and spoil all later sound.
 const MAX_SAMPLE: f32 = 1000.0;
 

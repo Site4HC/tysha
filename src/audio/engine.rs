@@ -302,7 +302,7 @@ impl Session {
         let (mut mic_priority, mic_stats) = (None, stats.clone());
         let (mut cable_priority, cable_stats) = (None, stats.clone());
         let mic_stream = open_device(choice.mic)?.build_input_stream(
-            config(mic_format),
+            stream_config(mic_format),
             move |sound: &[f32], _: &_| {
                 mic_priority
                     .get_or_insert_with(|| raise_priority(&mic_stats, AudioPriority::raise));
@@ -313,7 +313,7 @@ impl Session {
             None,
         )?;
         let cable_stream = open_device(choice.cable)?.build_output_stream(
-            config(cable_format),
+            stream_config(cable_format),
             move |sound: &mut [f32], _: &_| {
                 cable_priority
                     .get_or_insert_with(|| raise_priority(&cable_stats, AudioPriority::raise));
@@ -369,7 +369,7 @@ impl Choice<'_> {
     }
 }
 
-fn known_format(device: &DeviceInfo) -> Result<Format> {
+pub(super) fn known_format(device: &DeviceInfo) -> Result<Format> {
     device
         .format
         .with_context(|| format!("{} does not tell its format, it may be busy", device.name))
@@ -377,13 +377,13 @@ fn known_format(device: &DeviceInfo) -> Result<Format> {
 
 /// Only by ID. Windows moves streams of "the default device" to the new default by itself,
 /// and that may be CABLE Output.
-fn open_device(info: &DeviceInfo) -> Result<Device> {
+pub(super) fn open_device(info: &DeviceInfo) -> Result<Device> {
     cpal::default_host()
         .device_by_id(&info.id.parse()?)
         .with_context(|| format!("{} is gone", info.name))
 }
 
-fn config(format: Format) -> StreamConfig {
+pub(super) fn stream_config(format: Format) -> StreamConfig {
     StreamConfig {
         channels: format.channels,
         sample_rate: format.sample_rate,
