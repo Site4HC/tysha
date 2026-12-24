@@ -1,14 +1,23 @@
-//! Developer tool: measures how fast DeepFilterNet3 runs on this computer.
+//! Developer tool: denoises WAV files and measures how fast the denoisers run
+//! on this computer.
 
+use std::fs;
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
 
 use anyhow::{Result, ensure};
-use df::tract::{DfParams, DfTract, RuntimeParams};
-use ndarray::{Array2, ArrayView2};
+use df::tract::RuntimeParams;
+use tysha::audio::SAMPLE_RATE;
+use tysha::audio::denoiser::{DeepFilter, Denoiser, Rnnoise, WithStrength};
+use tysha::audio::framer::{FRAME_SIZE, Frame};
+use tysha::audio::offline::denoise_all;
+use tysha::audio::wav::{read_mono_48k, write_mono_48k};
 
-/// 10 ms of mono sound at 48 kHz, the only frame size the model accepts.
-const FRAME_SIZE: usize = 480;
+const USAGE: &str = "\
+Usage: tysha-cli denoise <in.wav> <out.wav> [--strength 0..100] [--engine df|rnnoise]
+       tysha-cli bench";
+
 const FRAME_MS: f64 = 10.0;
 
 const BENCH_FRAMES: usize = 1000;
@@ -19,12 +28,94 @@ fn main() -> Result<ExitCode> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["bench"] => bench()?,
-        _ => {
-            eprintln!("Usage: tysha-cli bench");
-            return Ok(ExitCode::from(2));
-        }
+        ["denoise", ref options @ ..] => match parse_denoise(options) {
+            Some(options) => denoise(&options)?,
+            None => return Ok(print_usage()),
+        },
+        _ => return Ok(print_usage()),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn print_usage() -> ExitCode {
+    eprintln!("{USAGE}");
+    ExitCode::from(2)
+}
+
+enum Engine {
+    DeepFilter,
+    Rnnoise,
+}
+
+struct DenoiseOptions<'a> {
+    input: &'a Path,
+    output: &'a Path,
+    strength: u8,
+    engine: Engine,
+}
+
+/// `None` if there is anything wrong with the options.
+fn parse_denoise<'a>(args: &[&'a str]) -> Option<DenoiseOptions<'a>> {
+    let mut paths = Vec::new();
+    let mut strength = 100;
+    let mut engine = Engine::DeepFilter;
+
+    let mut args = args.iter();
+    while let Some(&arg) = args.next() {
+        match arg {
+            "--strength" => strength = args.next()?.parse().ok().filter(|&s| s <= 100)?,
+            "--engine" => {
+                engine = match *args.next()? {
+                    "df" => Engine::DeepFilter,
+                    "rnnoise" => Engine::Rnnoise,
+                    _ => return None,
+                }
+            }
+            _ if arg.starts_with("--") => return None,
+            _ => paths.push(Path::new(arg)),
+        }
+    }
+    let [input, output] = paths[..] else {
+        return None;
+    };
+    Some(DenoiseOptions {
+        input,
+        output,
+        strength,
+        engine,
+    })
+}
+
+fn denoise(options: &DenoiseOptions) -> Result<()> {
+    // Compares real locations, because one file can be written as `a.wav` and `.\A.wav`.
+    if let (Ok(input), Ok(output)) = (
+        fs::canonicalize(options.input),
+        fs::canonicalize(options.output),
+    ) {
+        ensure!(
+            input != output,
+            "the input and the output are the same file, the recording would be lost"
+        );
+    }
+
+    let recording = read_mono_48k(options.input)?;
+    let engine: Box<dyn Denoiser> = match options.engine {
+        Engine::DeepFilter => Box::new(DeepFilter::new()?),
+        Engine::Rnnoise => Box::new(Rnnoise::new()),
+    };
+    let mut denoiser = WithStrength::new(engine, options.strength);
+
+    let start = Instant::now();
+    let denoised = denoise_all(&mut denoiser, &recording)?;
+    let elapsed = start.elapsed().as_secs_f64();
+    write_mono_48k(options.output, &denoised)?;
+
+    let duration = recording.len() as f64 / f64::from(SAMPLE_RATE);
+    println!(
+        "duration_s={duration:.2} processing_s={elapsed:.2} rtf={:.3}",
+        elapsed / duration
+    );
+    Ok(())
 }
 
 fn bench() -> Result<()> {
@@ -35,37 +126,45 @@ fn bench() -> Result<()> {
     };
     println!("profile={profile} frames={BENCH_FRAMES} warmup={WARMUP_FRAMES}");
 
-    // The model normally skips some of its networks when a frame is almost pure
-    // noise or almost clean. The `worst` thresholds make it run all of them every
-    // time. The bench input is pure noise, so `default` shows the cost of a pause
-    // between words, not of speech.
+    // With the thresholds of the library (`default`) DeepFilterNet skips some of its
+    // networks when a frame is almost pure noise or almost clean. The bench input is
+    // pure noise, so `default` shows the cost of a pause between words, not of speech.
+    // With `worst` all networks run on every frame, and the speed target is checked
+    // there. `work` has the thresholds that Tysha uses. They skip nothing either, so
+    // any difference between `work` and `worst` is only measurement noise.
     let default = RuntimeParams::default_with_ch(1);
     let worst = RuntimeParams::default_with_ch(1).with_thresholds(-100., 100., 100.);
 
     let frames = noise_frames(BENCH_FRAMES);
-    for (mode, params) in [("default", default), ("worst", worst)] {
-        let stats = summarize(&time_frames(&params, &frames)?[WARMUP_FRAMES..]);
-        println!(
-            "mode={mode} mean_ms={:.3} p99_ms={:.3} max_ms={:.3} rtf={:.3}",
-            stats.mean_ms, stats.p99_ms, stats.max_ms, stats.rtf
-        );
-    }
+    bench_engine(
+        "df mode=default",
+        DeepFilter::with_params(&default)?,
+        &frames,
+    )?;
+    bench_engine("df mode=work", DeepFilter::new()?, &frames)?;
+    bench_engine("df mode=worst", DeepFilter::with_params(&worst)?, &frames)?;
+    bench_engine("rnnoise", Rnnoise::new(), &frames)
+}
+
+fn bench_engine(name: &str, mut denoiser: impl Denoiser, frames: &[Frame]) -> Result<()> {
+    let stats = summarize(&time_frames(&mut denoiser, frames)?[WARMUP_FRAMES..]);
+    println!(
+        "engine={name} mean_ms={:.3} p99_ms={:.3} max_ms={:.3} rtf={:.3}",
+        stats.mean_ms, stats.p99_ms, stats.max_ms, stats.rtf
+    );
     Ok(())
 }
 
-/// Runs every frame through a fresh model and returns the time each one took, in ms.
-fn time_frames(params: &RuntimeParams, frames: &[[f32; FRAME_SIZE]]) -> Result<Vec<f64>> {
-    let mut model = DfTract::new(DfParams::default(), params)?;
-    let mut enhanced = Array2::<f32>::zeros((1, FRAME_SIZE));
-
+/// Returns the time each frame took, in ms.
+fn time_frames(denoiser: &mut dyn Denoiser, frames: &[Frame]) -> Result<Vec<f64>> {
+    let mut denoised = [0.0; FRAME_SIZE];
     let mut frame_ms = Vec::with_capacity(frames.len());
     for frame in frames {
-        let noisy = ArrayView2::from_shape((1, FRAME_SIZE), frame)?;
         let start = Instant::now();
-        model.process(noisy, enhanced.view_mut())?;
+        denoiser.process(frame, &mut denoised)?;
         frame_ms.push(start.elapsed().as_secs_f64() * 1000.0);
         ensure!(
-            enhanced.iter().all(|s| s.is_finite()),
+            denoised.iter().all(|s| s.is_finite()),
             "the model returned broken samples"
         );
     }
@@ -95,7 +194,7 @@ fn summarize(frame_ms: &[f64]) -> Stats {
 }
 
 /// Repeatable noise between -0.1 and 0.1 (xorshift32), the same on every run.
-fn noise_frames(count: usize) -> Vec<[f32; FRAME_SIZE]> {
+fn noise_frames(count: usize) -> Vec<Frame> {
     let mut seed = 1u32;
     let mut next_sample = || {
         seed ^= seed << 13;
