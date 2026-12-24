@@ -1,29 +1,47 @@
-# Тиша (Tysha)
+English | [Українська](README.uk.md)
 
-Безкоштовна програма для Windows, яка прибирає шум з мікрофона в реальному часі: клавіатуру, вентилятор, вулицю, собаку.
+# Tysha
 
-> **Статус: у розробці.** Користуватися ще не можна.
+A free Windows app that removes noise from your microphone in real time: keyboard, fan, street, dog.
 
-## Як це працюватиме
+"Tysha" (Тиша) is Ukrainian for "silence".
+
+> **Status: in development.** It is not ready to use yet.
+
+## How it will work
 
 ```
-мікрофон -> Тиша (нейромережа DeepFilterNet3) -> CABLE Input -> Discord, Zoom та інші
+microphone -> Tysha (DeepFilterNet3 neural network) -> CABLE Input -> Discord, Zoom and other apps
 ```
 
-Щоб передати чистий звук іншим програмам, потрібен безкоштовний віртуальний кабель VB-Cable. Його встановлюють окремо з [vb-audio.com](https://vb-audio.com/Cable/). У Discord чи Zoom мікрофоном обирають «CABLE Output».
+To pass the clean sound to other apps, you need VB-Cable, a free virtual audio cable. You install it separately from [vb-audio.com](https://vb-audio.com/Cable/). Then you choose "CABLE Output" as the microphone in Discord or Zoom.
 
-Звук обробляється лише на вашому комп'ютері.
+The sound is processed only on your computer. Tysha makes no network requests and never saves the sound to disk.
 
-## Збірка
+## Planned for version 1.0
 
-Потрібні [Rust](https://rustup.rs) і Visual Studio Build Tools з компонентами C++.
+- Noise removal with a total delay of up to 80 ms.
+- A tray icon to turn it on and off.
+- A settings window: microphone, strength, level meters, and a way to hear yourself.
+- A global hotkey and start with Windows.
+- One .exe file, no administrator rights needed.
+
+## Building
+
+You need [Rust](https://rustup.rs) and Visual Studio Build Tools with the C++ components.
 
 ```powershell
 cargo build --release
 ```
 
-Готовий файл: `target\release\Tysha.exe`.
+The result is `target\release\Tysha.exe`. For now it does nothing: the parts that already work are in `tysha-cli.exe`, a command-line tool for development.
 
-## Ліцензія
+## Development
+
+The code is written with [Claude Code](https://claude.com/claude-code). The project owner makes the decisions and tests on a real PC. Every change goes through automated tests and CI.
+
+The reasons behind the main decisions are in [docs/decisions](docs/decisions) (in Ukrainian).
+
+## License
 
 [MIT](LICENSE)
