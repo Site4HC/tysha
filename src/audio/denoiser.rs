@@ -76,11 +76,12 @@ pub struct DeepFilter {
 }
 
 impl DeepFilter {
-    /// The model guesses how far the voice is above the noise, in dB, and skips a part
-    /// of its work outside of these limits: below the first one it mutes everything,
-    /// above the other two it changes less or nothing. The defaults of the library
-    /// (-10, 30, 20) mute speech together with loud clicks, so we use the limits from
-    /// the authors' own programs, see ADR-0002.
+    /// The model guesses how far the voice is above the noise, in dB. Below the first
+    /// limit it mutes everything, above the other two it changes less or nothing. The
+    /// guess is always between -15 and 35, so with these limits it never skips work.
+    /// The defaults of the library (-10, 30, 20) are faster in pauses, but mute speech
+    /// together with loud clicks. The limits are from the authors' own programs, see
+    /// ADR-0002.
     const THRESHOLDS_DB: [f32; 3] = [-15.0, 35.0, 35.0];
 
     /// Loads the model, which takes about half a second.

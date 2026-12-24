@@ -126,11 +126,12 @@ fn bench() -> Result<()> {
     };
     println!("profile={profile} frames={BENCH_FRAMES} warmup={WARMUP_FRAMES}");
 
-    // DeepFilterNet skips some of its networks when a frame is almost pure noise or
-    // almost clean. `work` has the thresholds that Tysha uses, `default` the ones of
-    // the library. With `worst` all networks run on every frame, so the speed target
-    // is checked there. The bench input is pure noise, so the other two show the cost
-    // of a pause between words, not of speech.
+    // With the thresholds of the library (`default`) DeepFilterNet skips some of its
+    // networks when a frame is almost pure noise or almost clean. The bench input is
+    // pure noise, so `default` shows the cost of a pause between words, not of speech.
+    // With `worst` all networks run on every frame, and the speed target is checked
+    // there. `work` has the thresholds that Tysha uses. They skip nothing either, so
+    // any difference between `work` and `worst` is only measurement noise.
     let default = RuntimeParams::default_with_ch(1);
     let worst = RuntimeParams::default_with_ch(1).with_thresholds(-100., 100., 100.);
 

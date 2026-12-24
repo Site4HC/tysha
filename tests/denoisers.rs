@@ -147,8 +147,8 @@ fn denoise_all_removes_the_latency() {
     }
 }
 
-/// DeepFilterNet turns off after a few silent frames, and the end of a recording is
-/// pushed out of it with silence.
+/// The end of a recording is pushed out of the model with silence, and the model must
+/// not take that for a reason to stop.
 #[test]
 fn last_word_is_not_cut() {
     const LAST: usize = SECOND / 50;
