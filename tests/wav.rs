@@ -106,6 +106,10 @@ fn rejects_bad_files() {
             "broken",
         ),
         (
+            write("too_loud.wav", float_spec(), &[0.0f32, 1e20]),
+            "broken",
+        ),
+        (
             write("three.wav", spec(3, 48_000, 16), &[0i16, 0, 0]),
             "3 channels",
         ),

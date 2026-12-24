@@ -17,6 +17,10 @@ const STEPS_24_BIT: f32 = (1 << 23) as f32;
 /// Anything else is a damaged header, not a real recording.
 const SAMPLE_RATES: RangeInclusive<u32> = 4_000..=768_000;
 
+/// Float files may go a little above 1, but not this far. Absurd samples overflow
+/// inside the denoisers and break everything that comes after them.
+const MAX_SAMPLE: f32 = 1000.0;
+
 const MIN_RESAMPLER_CHUNK: usize = 1024;
 
 /// Reads a mono or stereo WAV of any sample rate as 48 kHz mono.
@@ -58,8 +62,8 @@ fn read(path: &Path) -> Result<Vec<f32>> {
     };
     ensure!(!interleaved.is_empty(), "there is no sound in the file");
     ensure!(
-        interleaved.iter().all(|s| s.is_finite()),
-        "the file has broken samples (NaN or infinity)"
+        interleaved.iter().all(|s| s.abs() <= MAX_SAMPLE),
+        "the file has broken samples (NaN, infinity or far too loud)"
     );
 
     let channels = usize::from(spec.channels);
