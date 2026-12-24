@@ -1,5 +1,5 @@
-//! Developer tool: denoises WAV files and measures how fast the denoisers run
-//! on this computer.
+//! Developer tool: lists sound devices, denoises WAV files and measures how fast the
+//! denoisers run on this computer.
 
 use std::fs;
 use std::path::Path;
@@ -10,12 +10,14 @@ use anyhow::{Result, ensure};
 use df::tract::RuntimeParams;
 use tysha::audio::SAMPLE_RATE;
 use tysha::audio::denoiser::{DeepFilter, Denoiser, Rnnoise, WithStrength};
+use tysha::audio::devices::{self, DeviceInfo, Direction, find_cable_input, pick_microphone};
 use tysha::audio::framer::{FRAME_SIZE, Frame};
 use tysha::audio::offline::denoise_all;
 use tysha::audio::wav::{read_mono_48k, write_mono_48k};
 
 const USAGE: &str = "\
-Usage: tysha-cli denoise <in.wav> <out.wav> [--strength 0..100] [--engine df|rnnoise]
+Usage: tysha-cli devices
+       tysha-cli denoise <in.wav> <out.wav> [--strength 0..100] [--engine df|rnnoise]
        tysha-cli bench";
 
 const FRAME_MS: f64 = 10.0;
@@ -28,6 +30,7 @@ fn main() -> Result<ExitCode> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["bench"] => bench()?,
+        ["devices"] => print!("{}", describe_devices(&devices::list()?)),
         ["denoise", ref options @ ..] => match parse_denoise(options) {
             Some(options) => denoise(&options)?,
             None => return Ok(print_usage()),
@@ -116,6 +119,65 @@ fn denoise(options: &DenoiseOptions) -> Result<()> {
         elapsed / duration
     );
     Ok(())
+}
+
+fn describe_devices(devices: &[DeviceInfo]) -> String {
+    let section = |direction| -> String {
+        let devices = devices
+            .iter()
+            .filter(|device| device.direction == direction);
+        devices.map(describe_device).collect()
+    };
+    format!(
+        "Microphones:\n{}\nOutputs:\n{}\n{}",
+        section(Direction::Input),
+        section(Direction::Output),
+        describe_choice(devices)
+    )
+}
+
+fn describe_device(device: &DeviceInfo) -> String {
+    let format = match device.format {
+        Some(format) => format!("{} Hz, {} ch", format.sample_rate, format.channels),
+        None => "unknown format".into(),
+    };
+    let is_input = device.direction == Direction::Input;
+    let is_cable_input = find_cable_input(std::slice::from_ref(device)).is_some();
+    let marks: String = [
+        (device.is_default, " [default]"),
+        (device.is_virtual(), " [virtual]"),
+        (
+            is_input && device.is_vb_cable(),
+            " [never used as a microphone]",
+        ),
+        (is_cable_input, " [Tysha sends the sound here]"),
+    ]
+    .into_iter()
+    .filter_map(|(applies, mark)| applies.then_some(mark))
+    .collect();
+    format!("  {}, {format}{marks}\n", device.name)
+}
+
+/// What Tysha would do now without any options, or what is in the way.
+fn describe_choice(devices: &[DeviceInfo]) -> String {
+    let mic = pick_microphone(devices, None);
+    let cable = find_cable_input(devices);
+    let mut text = String::new();
+    match &mic {
+        Ok(picked) => {
+            if let Some(default) = picked.instead_of {
+                text += &format!("{} is the default, but it is virtual\n", default.name);
+            }
+        }
+        Err(error) => text += &format!("No microphone yet: {error}\n"),
+    }
+    if cable.is_none() {
+        text += "No CABLE Input: install VB-Cable from https://vb-audio.com/Cable/\n";
+    }
+    if let (Ok(picked), Some(cable)) = (&mic, cable) {
+        text += &format!("Tysha would use: {} -> {}\n", picked.mic.name, cable.name);
+    }
+    text
 }
 
 fn bench() -> Result<()> {
@@ -210,6 +272,92 @@ fn noise_frames(count: usize) -> Vec<Frame> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tysha::audio::devices::Format;
+
+    fn device(direction: Direction, name: &str, driver: &str, is_default: bool) -> DeviceInfo {
+        DeviceInfo {
+            id: name.into(),
+            name: name.into(),
+            driver: driver.into(),
+            direction,
+            format: Some(Format {
+                sample_rate: 48_000,
+                channels: 2,
+            }),
+            is_default,
+        }
+    }
+
+    fn mic(name: &str, driver: &str, is_default: bool) -> DeviceInfo {
+        device(Direction::Input, name, driver, is_default)
+    }
+
+    fn cable_input() -> DeviceInfo {
+        let driver = "VB-Audio Virtual Cable";
+        device(Direction::Output, "CABLE Input", driver, false)
+    }
+
+    #[test]
+    fn devices_are_shown_with_marks() {
+        let mut broken = mic("Webcam", "USB Audio", false);
+        broken.format = None;
+        let text = describe_devices(&[
+            cable_input(),
+            mic("Realtek", "Realtek(R) Audio", true),
+            mic("CABLE Output", "VB-Audio Virtual Cable", false),
+            mic("Sonar", "SteelSeries Sonar Virtual Audio Device", false),
+            broken,
+        ]);
+
+        assert_eq!(
+            text,
+            "\
+Microphones:
+  Realtek, 48000 Hz, 2 ch [default]
+  CABLE Output, 48000 Hz, 2 ch [virtual] [never used as a microphone]
+  Sonar, 48000 Hz, 2 ch [virtual]
+  Webcam, unknown format
+
+Outputs:
+  CABLE Input, 48000 Hz, 2 ch [virtual] [Tysha sends the sound here]
+
+Tysha would use: Realtek -> CABLE Input
+"
+        );
+    }
+
+    #[test]
+    fn devices_explain_a_skipped_default() {
+        let text = describe_devices(&[
+            mic("Sonar", "SteelSeries Sonar Virtual Audio Device", true),
+            mic("Realtek", "Realtek(R) Audio", false),
+            cable_input(),
+        ]);
+
+        assert!(
+            text.contains("Tysha would use: Realtek -> CABLE Input\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Sonar is the default, but it is virtual"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn devices_ask_to_choose_and_to_install_the_cable() {
+        let text = describe_devices(&[
+            mic("Realtek", "Realtek(R) Audio", false),
+            mic("L80PRO", "USB Audio", false),
+        ]);
+
+        assert!(
+            text.contains("choose one of these with --mic:\n  Realtek\n  L80PRO"),
+            "{text}"
+        );
+        assert!(text.contains("vb-audio.com"), "{text}");
+        assert!(!text.contains("would use"), "{text}");
+    }
 
     #[test]
     fn summarize_reports_mean_p99_max_and_rtf() {
