@@ -144,7 +144,8 @@ impl Recording {
         };
         let is_whole = self.packets[first - 1..end].windows(2).all(|pair| {
             let expected = Duration::from_secs_f64((pair[1].1 - pair[0].1) as f64 / rate);
-            (pair[1].0 - pair[0].0).abs_diff(expected) <= MAX_JUMP
+            let actual = pair[1].0.saturating_sub(pair[0].0);
+            actual.abs_diff(expected) <= MAX_JUMP
         });
         let from = packet_start + ((start - packet_time).as_secs_f64() * rate).round() as usize;
         let to = from + (length.as_secs_f64() * rate).round() as usize;
@@ -253,6 +254,20 @@ mod tests {
         let empty = Recording::new(48_000);
         assert_eq!(
             empty.cut(Duration::ZERO, Duration::from_secs(1)).unwrap(),
+            None
+        );
+    }
+
+    /// Some drivers give time stamps that sometimes go back.
+    #[test]
+    fn cut_survives_time_going_back() {
+        let mut recording = Recording::new(48_000);
+        for ms in [0, 10, 20, 19, 40, 50] {
+            recording.push(Duration::from_millis(ms), &[0.1; 480]);
+        }
+        let start = Duration::from_millis(5);
+        assert_eq!(
+            recording.cut(start, Duration::from_millis(40)).unwrap(),
             None
         );
     }

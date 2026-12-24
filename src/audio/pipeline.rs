@@ -117,6 +117,7 @@ impl Stats {
     }
 
     /// How many times `CableReader` threw sound away, because too much of it was waiting.
+    /// Up to a frame that `Pipeline` drops once after every start is not counted.
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Relaxed)
     }

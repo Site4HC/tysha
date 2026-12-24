@@ -180,7 +180,7 @@ fn latency(test: LatencyTest) -> Result<ExitCode> {
             // The first seconds are not typical yet.
             let settled = &waiting_ms[waiting_ms.len() / 4..];
             let buffers_ms = settled.iter().sum::<f64>() / settled.len() as f64;
-            let mic_rate = mic.format.map_or(SAMPLE_RATE, |format| format.sample_rate);
+            let mic_rate = mic.format.as_ref().map_or(SAMPLE_RATE, |f| f.sample_rate);
             let Some(whole) = report("microphone -> CABLE Output", &probes)? else {
                 return Ok(ExitCode::FAILURE);
             };
@@ -192,9 +192,17 @@ fn latency(test: LatencyTest) -> Result<ExitCode> {
             println!("  our buffers:                   {buffers_ms:5.1} ms");
             println!("  resampler:                     {resampler_ms:5.1} ms");
             println!("  output of Windows and VB-Cable:{rest_ms:5.1} ms");
+            // A program that listens to the cable gets the sound in packets too.
+            let program_ms = probes[1].delivery_ms();
+            let total_ms = whole.median_ms + program_ms;
+            println!("CABLE Output -> a program that listens: {program_ms:.1} ms");
             println!(
-                "with the neural network about {:.0} ms, the limit is 80",
-                whole.median_ms + MODEL_LOOKAHEAD_MS
+                "together {total_ms:.0} ms, with the neural network about {:.0} ms, the limit is 80",
+                total_ms + MODEL_LOOKAHEAD_MS
+            );
+            println!(
+                "not included: the microphone itself and the radio of a wireless headset, \
+                 everything before Windows gets the sound"
             );
             println!(
                 "underruns={} dropped={} overflows={} xruns={}",
@@ -243,7 +251,7 @@ fn record(mut probes: [Probe; 2], mut watch: impl FnMut()) -> Result<[Probe; 2]>
 
 fn report(what: &str, [reference, late]: &[Probe; 2]) -> Result<Option<Summary>> {
     if !reference.has_good_stamps() || !late.has_good_stamps() {
-        println!("note: a driver gives wrong time stamps, so this is exact only to about 10 ms");
+        println!("note: a driver gives wrong time stamps, the real number is up to 10 ms higher");
     }
     let summary = compare(reference.recording(), late.recording())?;
     match &summary {
@@ -348,9 +356,9 @@ fn describe_devices(devices: &[DeviceInfo]) -> String {
 }
 
 fn describe_device(device: &DeviceInfo) -> String {
-    let format = match device.format {
-        Some(format) => format.to_string(),
-        None => "unknown format".into(),
+    let format = match &device.format {
+        Ok(format) => format.to_string(),
+        Err(error) => format!("unknown format ({error})"),
     };
     let is_input = device.direction == Direction::Input;
     let is_cable_input = find_cable_input(std::slice::from_ref(device)).is_some();
@@ -602,7 +610,7 @@ mod tests {
             name: name.into(),
             driver: driver.into(),
             direction,
-            format: Some(Format {
+            format: Ok(Format {
                 sample_rate: 48_000,
                 channels: 2,
             }),
@@ -622,7 +630,7 @@ mod tests {
     #[test]
     fn devices_are_shown_with_marks() {
         let mut broken = mic("Webcam", "USB Audio", false);
-        broken.format = None;
+        broken.format = Err("it is busy".into());
         let text = describe_devices(&[
             cable_input(),
             mic("Realtek", "Realtek(R) Audio", true),
@@ -638,7 +646,7 @@ Microphones:
   Realtek, 48000 Hz, 2 ch [default]
   CABLE Output, 48000 Hz, 2 ch [virtual] [never used as a microphone]
   Sonar, 48000 Hz, 2 ch [virtual]
-  Webcam, unknown format
+  Webcam, unknown format (it is busy)
 
 Outputs:
   CABLE Input, 48000 Hz, 2 ch [virtual] [Tysha sends the sound here]

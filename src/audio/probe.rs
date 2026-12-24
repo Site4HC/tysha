@@ -25,6 +25,7 @@ const LAGS: RangeInclusive<isize> = -2_400..=14_400;
 const MIN_WINDOWS: usize = 5;
 /// No driver holds sound back for longer than this, so such a time stamp is wrong.
 const MAX_DELIVERY_MS: f64 = 200.0;
+const STAMP_TOLERANCE_MS: f64 = 1.0;
 
 /// Space for a second of sound: `collect` is called much more often.
 const RING_SECONDS: usize = 1;
@@ -54,7 +55,7 @@ pub struct Probe {
     by_callbacks: Recording,
     /// From the time stamp to the callback, or from the callback to the time stamp.
     deliveries_ms: Vec<f64>,
-    longest_packet: usize,
+    packets_ms: Vec<f64>,
     sample_rate: u32,
 }
 
@@ -136,7 +137,7 @@ impl Probe {
             by_stamps: Recording::new(format.sample_rate),
             by_callbacks: Recording::new(format.sample_rate),
             deliveries_ms: Vec::new(),
-            longest_packet: 0,
+            packets_ms: Vec::new(),
             sample_rate: format.sample_rate,
         })
     }
@@ -165,7 +166,7 @@ impl Probe {
             } else {
                 -delivery_ms
             });
-            self.longest_packet = self.longest_packet.max(packet.len);
+            self.packets_ms.push(length.as_secs_f64() * 1000.0);
         }
     }
 
@@ -174,7 +175,8 @@ impl Probe {
     }
 
     /// Lined up by the time stamps of the driver, or by our callbacks if those are wrong.
-    /// The callbacks are less exact and cannot see what happens before Windows.
+    /// Then every packet counts as recorded at the last possible moment, so the real latency
+    /// is longer, not shorter.
     pub fn recording(&self) -> &Recording {
         if self.has_good_stamps() {
             &self.by_stamps
@@ -184,26 +186,33 @@ impl Probe {
     }
 
     pub fn has_good_stamps(&self) -> bool {
-        are_possible(&self.deliveries_ms)
+        // The first sample of a packet waits at least until the packet is full.
+        let min_ms = if self.is_input {
+            self.packet_ms() - STAMP_TOLERANCE_MS
+        } else {
+            0.0
+        };
+        are_possible(&self.deliveries_ms, min_ms)
     }
 
     /// How long the first sample of a packet needs between Windows and the callback.
     pub fn delivery_ms(&self) -> f64 {
         if self.has_good_stamps() {
-            self.deliveries_ms.iter().sum::<f64>() / self.deliveries_ms.len() as f64
+            median(self.deliveries_ms.clone()).unwrap_or(0.0)
         } else {
             self.packet_ms()
         }
     }
 
     pub fn packet_ms(&self) -> f64 {
-        self.longest_packet as f64 * 1000.0 / f64::from(self.sample_rate)
+        let packet = median(self.packets_ms.clone());
+        packet.unwrap_or(0.0)
     }
 }
 
 /// Sound cannot come before it was recorded, or be played before it was given.
-fn are_possible(deliveries_ms: &[f64]) -> bool {
-    let is_possible = |ms: &&f64| (0.0..MAX_DELIVERY_MS).contains(*ms);
+fn are_possible(deliveries_ms: &[f64], min_ms: f64) -> bool {
+    let is_possible = |ms: &&f64| (min_ms..MAX_DELIVERY_MS).contains(*ms);
     let possible = deliveries_ms.iter().filter(is_possible).count();
     possible > 0 && possible * 10 >= deliveries_ms.len() * 9
 }
@@ -245,11 +254,17 @@ fn summarize(mut delays_ms: Vec<f64>) -> Option<Summary> {
     }
     delays_ms.sort_by(f64::total_cmp);
     Some(Summary {
-        median_ms: delays_ms[delays_ms.len() / 2],
+        median_ms: median(delays_ms.clone())?,
         min_ms: delays_ms[0],
         max_ms: delays_ms[delays_ms.len() - 1],
         good_windows: delays_ms.len(),
     })
+}
+
+/// A few strange values change it much less than the average.
+fn median(mut values: Vec<f64>) -> Option<f64> {
+    values.sort_by(f64::total_cmp);
+    values.get(values.len() / 2).copied()
 }
 
 #[cfg(test)]
@@ -258,12 +273,15 @@ mod tests {
 
     #[test]
     fn impossible_time_stamps_are_noticed() {
-        assert!(are_possible(&[10.0, 11.0, 0.5]));
+        assert!(are_possible(&[10.0, 11.0, 0.5], 0.0));
+        // A packet of 10 ms cannot be ready 0.5 ms after its first sample.
+        assert!(!are_possible(&[0.5; 20], 10.0));
+        assert!(are_possible(&[11.7; 20], 10.0));
         // One strange packet at the start is normal.
-        assert!(are_possible(&[&[-3.0][..], &[10.0; 20]].concat()));
-        assert!(!are_possible(&[-3.0; 20]));
-        assert!(!are_possible(&[5_000.0; 20]));
-        assert!(!are_possible(&[]));
+        assert!(are_possible(&[&[-3.0][..], &[10.0; 20]].concat(), 10.0));
+        assert!(!are_possible(&[-3.0; 20], 0.0));
+        assert!(!are_possible(&[5_000.0; 20], 0.0));
+        assert!(!are_possible(&[], 0.0));
     }
 
     #[test]

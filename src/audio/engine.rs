@@ -370,9 +370,14 @@ impl Choice<'_> {
 }
 
 pub(super) fn known_format(device: &DeviceInfo) -> Result<Format> {
-    device
-        .format
-        .with_context(|| format!("{} does not tell its format, it may be busy", device.name))
+    let format = device.format.as_ref();
+    format.copied().map_err(|error| {
+        anyhow!(
+            "cannot open {}: {error} (if Windows blocks microphones, allow them in \
+                 Settings > Privacy & security > Microphone)",
+            device.name
+        )
+    })
 }
 
 /// Only by ID. Windows moves streams of "the default device" to the new default by itself,
@@ -545,6 +550,8 @@ struct Supervisor<B: Backend> {
     state: State,
     reconnects: u64,
     has_worked: bool,
+    /// Both devices of this session have called back.
+    has_sound: bool,
     next_attempt: Duration,
     watched: [Watched; 2],
 }
@@ -553,8 +560,26 @@ struct Supervisor<B: Backend> {
 #[derive(Clone, Copy, Default)]
 struct Watched {
     callbacks: u64,
-    since: Duration,
-    limit: Duration,
+    /// `None` until the first look after opening.
+    since: Option<Duration>,
+    has_called: bool,
+}
+
+impl Watched {
+    /// Notes new calls. `true` if there have been none for too long.
+    fn is_silent(&mut self, callbacks: u64, now: Duration) -> bool {
+        if self.callbacks != callbacks {
+            self.callbacks = callbacks;
+            self.since = Some(now);
+            self.has_called = true;
+        }
+        let limit = if self.has_called {
+            SILENCE_LIMIT
+        } else {
+            START_LIMIT
+        };
+        now - *self.since.get_or_insert(now) >= limit
+    }
 }
 
 impl<B: Backend> Supervisor<B> {
@@ -565,6 +590,7 @@ impl<B: Backend> Supervisor<B> {
             state: State::starting(),
             reconnects: 0,
             has_worked: false,
+            has_sound: false,
             next_attempt: Duration::ZERO,
             watched: Default::default(),
         }
@@ -574,7 +600,7 @@ impl<B: Backend> Supervisor<B> {
     fn tick(&mut self, now: Duration) {
         if self.session.is_some() {
             let Some(reason) = self.problem(now) else {
-                return;
+                return self.notice_sound();
             };
             tracing::warn!("lost the sound: {reason}");
             self.session = None;
@@ -589,15 +615,13 @@ impl<B: Backend> Supervisor<B> {
         let opened = catch_unwind(AssertUnwindSafe(|| self.backend.open()));
         match opened.unwrap_or_else(|_| Err(anyhow!("opening the devices has crashed"))) {
             Ok(session) => {
-                self.state = self.backend.state(&session);
+                // The state stays `Waiting` until there is sound, see `notice_sound`.
                 self.watched = self.backend.callbacks(&session).map(|callbacks| Watched {
                     callbacks,
-                    since: now,
-                    limit: START_LIMIT,
+                    ..Watched::default()
                 });
+                self.has_sound = false;
                 self.session = Some(session);
-                self.reconnects += u64::from(self.has_worked);
-                self.has_worked = true;
             }
             Err(error) => {
                 self.state = State::Waiting {
@@ -607,22 +631,28 @@ impl<B: Backend> Supervisor<B> {
         }
     }
 
+    /// A device can open without any error and never give or take sound, so opening alone
+    /// is not a success.
+    fn notice_sound(&mut self) {
+        if let Some(session) = &self.session
+            && !self.has_sound
+            && self.watched.iter().all(|watched| watched.has_called)
+        {
+            self.has_sound = true;
+            self.state = self.backend.state(session);
+            self.reconnects += u64::from(self.has_worked);
+            self.has_worked = true;
+        }
+    }
+
     fn problem(&mut self, now: Duration) -> Option<String> {
         let session = self.session.as_ref()?;
         if let Some(problem) = self.backend.problem(session) {
             return Some(problem);
         }
-        let callbacks = self.backend.callbacks(session);
-        for (watched, callbacks) in self.watched.iter_mut().zip(callbacks) {
-            if watched.callbacks != callbacks {
-                *watched = Watched {
-                    callbacks,
-                    since: now,
-                    limit: SILENCE_LIMIT,
-                };
-            }
-        }
-        let [mic, cable] = self.watched.map(|w| now - w.since >= w.limit);
+        let [mic, cable] = self.backend.callbacks(session);
+        let mic = self.watched[0].is_silent(mic, now);
+        let cable = self.watched[1].is_silent(cable, now);
         if mic {
             Some("the microphone has stopped without any error".into())
         } else if cable {
@@ -661,7 +691,7 @@ mod tests {
             } else {
                 Direction::Input
             },
-            format: Some(Format {
+            format: Ok(Format {
                 sample_rate,
                 channels: 1,
             }),
@@ -846,7 +876,8 @@ mod tests {
 
         let mut supervisor = Supervisor::fake(None, &devices);
         supervisor.run_with(6_000, [false, true]);
-        assert_eq!(supervisor.attempts_ms(), [0, 5_000]);
+        // Counted from the first look after opening.
+        assert_eq!(supervisor.attempts_ms(), [0, 5_100]);
     }
 
     #[test]
@@ -865,6 +896,59 @@ mod tests {
         supervisor.backend.devices.push(device(L80, 48_000));
         supervisor.run(2_000);
         assert_eq!(supervisor.running(), Some((L80, 48_000)));
+    }
+
+    #[test]
+    fn forbidden_microphone_tells_why_and_is_tried_again() {
+        let mut mic = device(REALTEK, 48_000);
+        mic.format = Err("Access is denied. (os error 5)".into());
+        let mut supervisor = Supervisor::fake(None, &[mic, device(CABLE, 48_000)]);
+        supervisor.run(5_000);
+        assert_eq!(supervisor.attempts_ms(), [0, 2_000, 4_000]);
+        assert!(supervisor.reason().contains("Access is denied"));
+        assert!(supervisor.reason().contains("Privacy"));
+
+        supervisor.backend.devices[0] = device(REALTEK, 48_000);
+        supervisor.run(3_000);
+        assert_eq!(supervisor.running(), Some((REALTEK, 48_000)));
+    }
+
+    /// Opening proves nothing: some devices open and then give no sound.
+    #[test]
+    fn running_means_that_both_devices_call_back() {
+        let devices = [device(L80, 48_000), device(CABLE, 48_000)];
+        let mut supervisor = Supervisor::fake(None, &devices);
+        for _ in 0..300 {
+            supervisor.run_with(100, [false, true]);
+            assert_eq!(supervisor.running(), None);
+        }
+        assert!(supervisor.reason().contains("microphone has stopped"));
+        assert_eq!(supervisor.reconnects, 0);
+
+        supervisor.run(6_000);
+        assert_eq!(supervisor.running(), Some((L80, 48_000)));
+        assert_eq!(supervisor.reconnects, 0);
+
+        // A short loss is visible too, otherwise nobody would know about it.
+        supervisor.backend.problem = Some("unplugged".into());
+        supervisor.run(100);
+        assert_eq!(supervisor.running(), None);
+        supervisor.run(200);
+        assert_eq!(supervisor.running(), Some((L80, 48_000)));
+        assert_eq!(supervisor.reconnects, 1);
+    }
+
+    /// Loading a large model can take longer than the first call may take.
+    #[test]
+    fn slow_opening_does_not_count_as_silence() {
+        let devices = [device(REALTEK, 48_000), device(CABLE, 48_000)];
+        let mut supervisor = Supervisor::fake(None, &devices);
+        supervisor.run_with(100, [false; 2]);
+        supervisor.backend.now += Duration::from_secs(10);
+        supervisor.run_with(1_000, [false; 2]);
+        supervisor.run(1_000);
+        assert_eq!(supervisor.attempts_ms(), [0]);
+        assert_eq!(supervisor.running(), Some((REALTEK, 48_000)));
     }
 
     #[test]
@@ -977,7 +1061,7 @@ mod tests {
             let crashes = self.opened == 1;
             let new_denoiser: DenoiserFactory = Arc::new(move || {
                 Ok(if crashes {
-                    Box::new(Crashing(3))
+                    Box::new(Crashing(10))
                 } else {
                     Box::new(Passthrough)
                 })
@@ -1015,6 +1099,13 @@ mod tests {
         });
         for tick in 0..60 {
             supervisor.tick(CHECK * tick);
+            if tick == 20 {
+                // It has worked so far, the next frame is one too many.
+                assert_eq!(supervisor.backend.opened, 1);
+                assert!(matches!(supervisor.state, State::Running { .. }));
+                let (_, _, writer) = supervisor.session.as_mut().unwrap();
+                writer.write(&[0.0; 2 * FRAME_SIZE]);
+            }
             supervisor.backend.callbacks += 10;
             thread::sleep(Duration::from_millis(5));
         }

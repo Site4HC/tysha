@@ -34,8 +34,8 @@ pub struct DeviceInfo {
     pub name: String,
     pub driver: String,
     pub direction: Direction,
-    /// `None` if Windows did not tell, for example when the device is busy.
-    pub format: Option<Format>,
+    /// Or why Windows did not tell it.
+    pub format: Result<Format, String>,
     pub is_default: bool,
 }
 
@@ -108,10 +108,12 @@ fn describe(device: &Device, defaults: &[DeviceId]) -> Result<DeviceInfo, cpal::
         name: description.name().into(),
         driver: description.driver().unwrap_or_default().into(),
         direction,
-        format: config.ok().map(|config| Format {
-            sample_rate: config.sample_rate(),
-            channels: config.channels(),
-        }),
+        format: config
+            .map_err(|error| error.to_string())
+            .map(|config| Format {
+                sample_rate: config.sample_rate(),
+                channels: config.channels(),
+            }),
     })
 }
 
@@ -203,7 +205,7 @@ mod tests {
             name: name.into(),
             driver: driver.into(),
             direction,
-            format: None,
+            format: Err("unknown".into()),
             is_default: false,
         }
     }
