@@ -14,7 +14,7 @@ A free Windows app that removes noise from your microphone in real time: keyboar
 microphone -> Tysha (DeepFilterNet3 neural network) -> CABLE Input -> Discord, Zoom and other apps
 ```
 
-To pass the clean sound to other apps, you need VB-Cable, a free virtual audio cable. You install it separately from [vb-audio.com](https://vb-audio.com/Cable/). Then you choose "CABLE Output" as the microphone in Discord or Zoom.
+To pass the clean sound to other apps, you need VB-Cable, a free virtual audio cable. You install it separately from [vb-audio.com](https://vb-audio.com/Cable/). Tysha itself does not need administrator rights, but the VB-Cable installer does, just once. Restart your PC after installing it. Then you choose "CABLE Output" as the microphone in Discord or Zoom.
 
 The sound is processed only on your computer. Tysha makes no network requests and never saves the sound to disk.
 
@@ -24,7 +24,7 @@ The sound is processed only on your computer. Tysha makes no network requests an
 - A tray icon to turn it on and off.
 - A settings window: microphone, strength, level meters, and a way to hear yourself.
 - A global hotkey and start with Windows.
-- One .exe file, no administrator rights needed.
+- One .exe file that runs without administrator rights.
 
 ## Building
 
