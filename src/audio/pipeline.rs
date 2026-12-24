@@ -54,6 +54,8 @@ pub struct Setup {
 
 /// What the threads tell about themselves. Outlives reconnects, so the counters only grow.
 pub struct Stats {
+    mic_callbacks: AtomicU64,
+    cable_callbacks: AtomicU64,
     underruns: AtomicU64,
     overruns: AtomicU64,
     waiting_ms: AtomicF32,
@@ -78,6 +80,8 @@ impl AtomicF32 {
 impl Default for Stats {
     fn default() -> Self {
         let stats = Self {
+            mic_callbacks: AtomicU64::default(),
+            cable_callbacks: AtomicU64::default(),
             underruns: AtomicU64::default(),
             overruns: AtomicU64::default(),
             waiting_ms: AtomicF32::default(),
@@ -99,6 +103,11 @@ impl Stats {
     /// How many times sound was thrown away, because there was too much of it.
     pub fn overruns(&self) -> u64 {
         self.overruns.load(Relaxed)
+    }
+
+    /// How many times the microphone and the cable have called back.
+    pub fn callbacks(&self) -> [u64; 2] {
+        [&self.mic_callbacks, &self.cable_callbacks].map(|count| count.load(Relaxed))
     }
 
     /// Average over the last second.
@@ -190,6 +199,7 @@ pub fn connect(setup: &Setup, stats: Arc<Stats>) -> (MicWriter, PipelineEnds, Ca
 impl MicWriter {
     /// Mixes the channels to mono and puts the sound into the buffer.
     pub fn write(&mut self, interleaved: &[f32]) {
+        self.stats.mic_callbacks.fetch_add(1, Relaxed);
         let mono = interleaved.chunks_exact(self.channels).map(|frame| {
             let sample = frame.iter().sum::<f32>() / frame.len() as f32;
             // Also false for NaN.
@@ -209,6 +219,7 @@ impl MicWriter {
 impl CableReader {
     /// Fills all channels with the same sound, or with silence if there is none.
     pub fn read(&mut self, interleaved: &mut [f32]) {
+        self.stats.cable_callbacks.fetch_add(1, Relaxed);
         let wanted = interleaved.len() / self.channels;
         // Enough for this read and the target after it.
         let enough = wanted + self.target.next_multiple_of(FRAME_SIZE);

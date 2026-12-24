@@ -417,3 +417,11 @@ fn burst_at_the_start_is_not_an_overrun() {
     let waiting_ms = simulation.stats.waiting_ms();
     assert!((waiting_ms - 20.0).abs() <= 5.0, "{waiting_ms} ms waiting");
 }
+
+#[test]
+fn callbacks_are_counted() {
+    let mut simulation = Simulation::new(mono(48_000), 20.0);
+    simulation.mic_on = false;
+    simulation.run(SECOND);
+    assert_eq!(simulation.stats.callbacks(), [0, 100]);
+}

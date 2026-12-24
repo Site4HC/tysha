@@ -1,10 +1,11 @@
 //! Connects the microphone, the processing thread and the cable.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -20,6 +21,14 @@ pub const DEFAULT_TARGET_MS: f64 = 20.0;
 
 /// How long the processing thread sleeps when there is nothing to do.
 const POLL: Duration = Duration::from_millis(1);
+/// Attempts to open the devices are never closer than this.
+const RETRY: Duration = Duration::from_secs(2);
+/// A driver can stop without any error. Devices call back about every 10 ms, so after this
+/// long without a call something is wrong.
+const SILENCE_LIMIT: Duration = Duration::from_secs(2);
+/// The same for the first call after opening.
+const START_LIMIT: Duration = Duration::from_secs(5);
+
 /// How often the engine looks after the devices.
 const CHECK: Duration = Duration::from_millis(100);
 
@@ -47,6 +56,14 @@ pub enum State {
     },
 }
 
+impl State {
+    fn starting() -> Self {
+        Self::Waiting {
+            reason: "starting".into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Status {
     pub state: State,
@@ -55,11 +72,13 @@ pub struct Status {
     pub correction_ppm: f32,
     pub underruns: u64,
     pub overruns: u64,
+    pub reconnects: u64,
 }
 
-/// Works until it is dropped.
+/// Works until it is dropped, whatever happens to the devices.
 pub struct Engine {
-    state: Arc<Mutex<State>>,
+    /// The state and the number of reconnects.
+    shared: Arc<Mutex<(State, u64)>>,
     stats: Arc<Stats>,
     stop: Option<Sender<()>>,
     thread: Option<JoinHandle<()>>,
@@ -67,17 +86,30 @@ pub struct Engine {
 
 impl Engine {
     pub fn start(options: EngineOptions, new_denoiser: DenoiserFactory) -> Self {
-        let state = Arc::new(Mutex::new(State::Waiting {
-            reason: "starting".into(),
-        }));
+        let shared = Arc::new(Mutex::new((State::starting(), 0)));
         let stats = Arc::<Stats>::default();
         let (stop, stopped) = mpsc::channel();
         let thread = {
-            let (state, stats) = (state.clone(), stats.clone());
-            thread::spawn(move || run(&options, &new_denoiser, &state, &stats, &stopped))
+            let shared = shared.clone();
+            let mut supervisor = Supervisor::new(SoundDevices {
+                options,
+                new_denoiser,
+                stats: stats.clone(),
+            });
+            thread::spawn(move || {
+                let start = Instant::now();
+                loop {
+                    supervisor.tick(start.elapsed());
+                    *shared.lock().unwrap_or_else(PoisonError::into_inner) =
+                        (supervisor.state.clone(), supervisor.reconnects);
+                    if stopped.recv_timeout(CHECK) != Err(RecvTimeoutError::Timeout) {
+                        return;
+                    }
+                }
+            })
         };
         Self {
-            state,
+            shared,
             stats,
             stop: Some(stop),
             thread: Some(thread),
@@ -85,9 +117,11 @@ impl Engine {
     }
 
     pub fn status(&self) -> Status {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let (state, reconnects) = shared.clone();
         Status {
-            state: state.clone(),
+            state,
+            reconnects,
             level: self.stats.level(),
             waiting_ms: self.stats.waiting_ms(),
             correction_ppm: self.stats.correction_ppm(),
@@ -107,34 +141,10 @@ impl Drop for Engine {
     }
 }
 
-fn run(
-    options: &EngineOptions,
-    new_denoiser: &DenoiserFactory,
-    state: &Mutex<State>,
-    stats: &Arc<Stats>,
-    stopped: &Receiver<()>,
-) {
-    let set_state = |new| *state.lock().unwrap_or_else(PoisonError::into_inner) = new;
-    let session = match Session::open(options, new_denoiser, stats) {
-        Ok(session) => session,
-        Err(error) => {
-            return set_state(State::Waiting {
-                reason: format!("{error:#}"),
-            });
-        }
-    };
-    set_state(session.state.clone());
-    while stopped.recv_timeout(CHECK) == Err(mpsc::RecvTimeoutError::Timeout) {
-        if let Ok(reason) = session.errors.try_recv() {
-            return set_state(State::Waiting { reason });
-        }
-    }
-}
-
 /// Both devices and the processing thread, from opening to the first problem.
 struct Session {
     state: State,
-    errors: Receiver<String>,
+    problems: Receiver<String>,
     // The streams go first, so that nothing waits for a thread that has already stopped.
     _streams: [Stream; 2],
     _worker: Worker,
@@ -147,31 +157,23 @@ impl Session {
         stats: &Arc<Stats>,
     ) -> Result<Self> {
         let devices = devices::list()?;
-        let picked = pick_microphone(&devices, options.mic.as_deref())?;
-        let cable = find_cable_input(&devices)
-            .context("no CABLE Input, install VB-Cable from https://vb-audio.com/Cable/")?;
-        let format = known_format(picked.mic)?;
+        let choice = choose(&devices, options)?;
+        let mic_format = choice.setup.mic;
         let cable_format = Format {
             sample_rate: SAMPLE_RATE,
-            channels: known_format(cable)?.channels,
+            channels: choice.setup.cable_channels,
         };
-
-        let setup = Setup {
-            mic: format,
-            cable_channels: cable_format.channels,
-            target_ms: options.target_ms,
-        };
-        let (mut writer, ends, mut reader) = connect(&setup, stats.clone());
-        let (error_sender, errors) = mpsc::channel();
+        let (mut writer, ends, mut reader) = connect(&choice.setup, stats.clone());
+        let (error_sender, problems) = mpsc::channel();
         let worker = Worker::start(ends, new_denoiser.clone(), error_sender.clone())?;
 
-        let mic_stream = open_device(picked.mic)?.build_input_stream(
-            config(format),
+        let mic_stream = open_device(choice.mic)?.build_input_stream(
+            config(mic_format),
             move |sound: &[f32], _: &_| writer.write(sound),
             on_error(stats, &error_sender, "microphone"),
             None,
         )?;
-        let cable_stream = open_device(cable)?.build_output_stream(
+        let cable_stream = open_device(choice.cable)?.build_output_stream(
             config(cable_format),
             move |sound: &mut [f32], _: &_| reader.read(sound),
             on_error(stats, &error_sender, "CABLE Input"),
@@ -181,15 +183,45 @@ impl Session {
         mic_stream.play()?;
 
         Ok(Self {
-            state: State::Running {
-                mic: picked.mic.name.clone(),
-                format,
-                instead_of: picked.instead_of.map(|default| default.name.clone()),
-            },
-            errors,
+            state: choice.state(),
+            problems,
             _streams: [mic_stream, cable_stream],
             _worker: worker,
         })
+    }
+}
+
+/// Which devices to open and how.
+struct Choice<'a> {
+    mic: &'a DeviceInfo,
+    instead_of: Option<&'a DeviceInfo>,
+    cable: &'a DeviceInfo,
+    setup: Setup,
+}
+
+fn choose<'a>(devices: &'a [DeviceInfo], options: &EngineOptions) -> Result<Choice<'a>> {
+    let picked = pick_microphone(devices, options.mic.as_deref())?;
+    let cable = find_cable_input(devices)
+        .context("no CABLE Input, install VB-Cable from https://vb-audio.com/Cable/")?;
+    Ok(Choice {
+        mic: picked.mic,
+        instead_of: picked.instead_of,
+        cable,
+        setup: Setup {
+            mic: known_format(picked.mic)?,
+            cable_channels: known_format(cable)?.channels,
+            target_ms: options.target_ms,
+        },
+    })
+}
+
+impl Choice<'_> {
+    fn state(&self) -> State {
+        State::Running {
+            mic: self.mic.name.clone(),
+            format: self.setup.mic,
+            instead_of: self.instead_of.map(|default| default.name.clone()),
+        }
     }
 }
 
@@ -215,16 +247,22 @@ fn config(format: Format) -> StreamConfig {
     }
 }
 
-/// `Xrun` means that Windows has dropped some sound. After any other error the stream is
-/// over, so a message does not disturb the sound.
+/// `Xrun` means that Windows has dropped some sound of the microphone. Some drivers say so
+/// even before the first sound, when nothing could be lost yet. After any other error the
+/// stream is over, so a message does not disturb the sound.
 fn on_error(
     stats: &Arc<Stats>,
     errors: &Sender<String>,
     device: &'static str,
 ) -> impl FnMut(cpal::Error) + Send + 'static {
     let (stats, errors) = (stats.clone(), errors.clone());
+    let [calls_before, _] = stats.callbacks();
     move |error| match error.kind() {
-        ErrorKind::Xrun => stats.count_overrun(),
+        ErrorKind::Xrun => {
+            if stats.callbacks()[0] > calls_before {
+                stats.count_overrun();
+            }
+        }
         _ => {
             let _ = errors.send(format!("{device}: {error}"));
         }
@@ -287,5 +325,454 @@ impl Drop for Worker {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+/// Something that can be opened again after a problem.
+trait Backend {
+    type Session;
+
+    fn open(&mut self) -> Result<Self::Session>;
+    fn state(&self, session: &Self::Session) -> State;
+    /// Why the session cannot go on, if it cannot.
+    fn problem(&self, session: &Self::Session) -> Option<String>;
+    /// How many times the microphone and the cable have called back.
+    fn callbacks(&self, session: &Self::Session) -> [u64; 2];
+}
+
+/// Opens a real `Session`.
+struct SoundDevices {
+    options: EngineOptions,
+    new_denoiser: DenoiserFactory,
+    stats: Arc<Stats>,
+}
+
+impl Backend for SoundDevices {
+    type Session = Session;
+
+    fn open(&mut self) -> Result<Session> {
+        Session::open(&self.options, &self.new_denoiser, &self.stats)
+    }
+
+    fn state(&self, session: &Session) -> State {
+        session.state.clone()
+    }
+
+    fn problem(&self, session: &Session) -> Option<String> {
+        session.problems.try_recv().ok()
+    }
+
+    fn callbacks(&self, _: &Session) -> [u64; 2] {
+        self.stats.callbacks()
+    }
+}
+
+/// Keeps a session open.
+struct Supervisor<B: Backend> {
+    backend: B,
+    session: Option<B::Session>,
+    state: State,
+    reconnects: u64,
+    has_worked: bool,
+    next_attempt: Duration,
+    watched: [Watched; 2],
+}
+
+/// The last sign of life of one device.
+#[derive(Clone, Copy, Default)]
+struct Watched {
+    callbacks: u64,
+    since: Duration,
+    limit: Duration,
+}
+
+impl<B: Backend> Supervisor<B> {
+    fn new(backend: B) -> Self {
+        Self {
+            backend,
+            session: None,
+            state: State::starting(),
+            reconnects: 0,
+            has_worked: false,
+            next_attempt: Duration::ZERO,
+            watched: Default::default(),
+        }
+    }
+
+    /// Call it often. `now` is the time since any fixed moment.
+    fn tick(&mut self, now: Duration) {
+        if self.session.is_some() {
+            let Some(reason) = self.problem(now) else {
+                return;
+            };
+            self.session = None;
+            self.state = State::Waiting { reason };
+        }
+        if now < self.next_attempt {
+            return;
+        }
+        self.next_attempt = now + RETRY;
+
+        // cpal panics if a device disappears while it is being asked about.
+        let opened = catch_unwind(AssertUnwindSafe(|| self.backend.open()));
+        match opened.unwrap_or_else(|_| Err(anyhow!("opening the devices has crashed"))) {
+            Ok(session) => {
+                self.state = self.backend.state(&session);
+                self.watched = self.backend.callbacks(&session).map(|callbacks| Watched {
+                    callbacks,
+                    since: now,
+                    limit: START_LIMIT,
+                });
+                self.session = Some(session);
+                self.reconnects += u64::from(self.has_worked);
+                self.has_worked = true;
+            }
+            Err(error) => {
+                self.state = State::Waiting {
+                    reason: format!("{error:#}"),
+                };
+            }
+        }
+    }
+
+    fn problem(&mut self, now: Duration) -> Option<String> {
+        let session = self.session.as_ref()?;
+        if let Some(problem) = self.backend.problem(session) {
+            return Some(problem);
+        }
+        let callbacks = self.backend.callbacks(session);
+        for (watched, callbacks) in self.watched.iter_mut().zip(callbacks) {
+            if watched.callbacks != callbacks {
+                *watched = Watched {
+                    callbacks,
+                    since: now,
+                    limit: SILENCE_LIMIT,
+                };
+            }
+        }
+        let [mic, cable] = self.watched.map(|w| now - w.since >= w.limit);
+        if mic {
+            Some("the microphone has stopped without any error".into())
+        } else if cable {
+            Some("CABLE Input has stopped without any error".into())
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::devices::Direction;
+
+    const REALTEK: &str = "Microphone Array (Realtek(R) Audio)";
+    const L80: &str = "Microphone (L80PRO)";
+    const CABLE: &str = "CABLE Input (VB-Audio Virtual Cable)";
+
+    fn device(name: &str, sample_rate: u32) -> DeviceInfo {
+        let is_cable = name == CABLE;
+        DeviceInfo {
+            id: name.into(),
+            name: name.into(),
+            driver: if is_cable {
+                "VB-Audio Virtual Cable"
+            } else {
+                ""
+            }
+            .into(),
+            direction: if is_cable {
+                Direction::Output
+            } else {
+                Direction::Input
+            },
+            format: Some(Format {
+                sample_rate,
+                channels: 1,
+            }),
+            is_default: false,
+        }
+    }
+
+    /// Chooses devices like the real one, but opens nothing.
+    struct FakeBackend {
+        options: EngineOptions,
+        devices: Vec<DeviceInfo>,
+        panics: bool,
+        now: Duration,
+        attempts: Vec<Duration>,
+        problem: Option<String>,
+        callbacks: [u64; 2],
+    }
+
+    impl Backend for FakeBackend {
+        type Session = State;
+
+        fn open(&mut self) -> Result<State> {
+            self.attempts.push(self.now);
+            assert!(!self.panics, "a panic inside cpal");
+            let choice = choose(&self.devices, &self.options)?;
+            self.problem = None;
+            Ok(choice.state())
+        }
+
+        fn state(&self, session: &State) -> State {
+            session.clone()
+        }
+
+        fn problem(&self, _: &State) -> Option<String> {
+            self.problem.clone()
+        }
+
+        fn callbacks(&self, _: &State) -> [u64; 2] {
+            self.callbacks
+        }
+    }
+
+    impl Supervisor<FakeBackend> {
+        fn fake(mic: Option<&str>, devices: &[DeviceInfo]) -> Self {
+            Self::new(FakeBackend {
+                options: EngineOptions {
+                    mic: mic.map(Into::into),
+                    target_ms: DEFAULT_TARGET_MS,
+                },
+                devices: devices.into(),
+                panics: false,
+                now: Duration::ZERO,
+                attempts: Vec::new(),
+                problem: None,
+                callbacks: [0; 2],
+            })
+        }
+
+        /// Ticks every 100 ms, like the engine. `calling` tells which device calls back.
+        fn run_with(&mut self, ms: u64, calling: [bool; 2]) {
+            for _ in 0..ms / 100 {
+                self.tick(self.backend.now);
+                self.backend.now += CHECK;
+                for (count, calling) in self.backend.callbacks.iter_mut().zip(calling) {
+                    *count += if calling { 10 } else { 0 };
+                }
+            }
+        }
+
+        fn run(&mut self, ms: u64) {
+            self.run_with(ms, [true; 2]);
+        }
+
+        /// The device is unplugged.
+        fn lose(&mut self, name: &str) {
+            self.backend.devices.retain(|device| device.name != name);
+            self.backend.problem = Some(format!("{name}: unplugged"));
+        }
+
+        fn attempts_ms(&mut self) -> Vec<u128> {
+            let attempts = std::mem::take(&mut self.backend.attempts);
+            attempts.iter().map(Duration::as_millis).collect()
+        }
+
+        fn running(&self) -> Option<(&str, u32)> {
+            match &self.state {
+                State::Running { mic, format, .. } => Some((mic, format.sample_rate)),
+                State::Waiting { .. } => None,
+            }
+        }
+
+        fn reason(&self) -> &str {
+            match &self.state {
+                State::Waiting { reason } => reason,
+                State::Running { mic, .. } => panic!("running with {mic}"),
+            }
+        }
+    }
+
+    #[test]
+    fn opens_once_while_everything_works() {
+        let devices = [device(REALTEK, 48_000), device(CABLE, 48_000)];
+        let mut supervisor = Supervisor::fake(None, &devices);
+        supervisor.run(60_000);
+
+        assert_eq!(supervisor.attempts_ms(), [0]);
+        assert_eq!(supervisor.running(), Some((REALTEK, 48_000)));
+        assert_eq!(supervisor.reconnects, 0);
+    }
+
+    #[test]
+    fn retries_every_two_seconds() {
+        let mic = device(REALTEK, 48_000);
+        let mut supervisor = Supervisor::fake(None, &[mic.clone(), device(CABLE, 48_000)]);
+        supervisor.run(10_000);
+        supervisor.attempts_ms();
+
+        // At once, then every 2 s.
+        supervisor.lose(REALTEK);
+        supervisor.run(7_000);
+        assert_eq!(supervisor.attempts_ms(), [10_000, 12_000, 14_000, 16_000]);
+        assert_eq!(supervisor.reason(), "there is no real microphone");
+
+        supervisor.backend.devices.push(mic);
+        supervisor.run(10_000);
+        assert_eq!(supervisor.attempts_ms(), [18_000]);
+        assert_eq!(supervisor.running(), Some((REALTEK, 48_000)));
+        assert_eq!(supervisor.reconnects, 1);
+    }
+
+    #[test]
+    fn flapping_device_is_not_opened_more_often() {
+        let devices = [device(REALTEK, 48_000), device(CABLE, 48_000)];
+        let mut supervisor = Supervisor::fake(None, &devices);
+        for _ in 0..60 {
+            supervisor.backend.problem = Some("broken again".into());
+            supervisor.run(100);
+        }
+        assert_eq!(supervisor.attempts_ms(), [0, 2_000, 4_000]);
+    }
+
+    #[test]
+    fn reads_the_format_again() {
+        let mut supervisor = Supervisor::fake(None, &[device(L80, 16_000), device(CABLE, 48_000)]);
+        supervisor.run(5_000);
+        assert_eq!(supervisor.running(), Some((L80, 16_000)));
+
+        supervisor.lose(L80);
+        supervisor.run(5_000);
+        assert_eq!(supervisor.running(), None);
+        supervisor.backend.devices.push(device(L80, 8_000));
+        supervisor.run(2_000);
+        assert_eq!(supervisor.running(), Some((L80, 8_000)));
+    }
+
+    #[test]
+    fn silent_driver_is_reopened() {
+        for calling in [[false, true], [true, false]] {
+            let devices = [device(REALTEK, 48_000), device(CABLE, 48_000)];
+            let mut supervisor = Supervisor::fake(None, &devices);
+            supervisor.run(10_000);
+            supervisor.attempts_ms();
+
+            supervisor.run_with(1_900, calling);
+            assert_eq!(supervisor.attempts_ms(), []);
+            supervisor.run_with(400, calling);
+            assert_eq!(supervisor.attempts_ms().len(), 1);
+            supervisor.run(10_000);
+            assert_eq!(supervisor.attempts_ms(), []);
+            assert_eq!(supervisor.reconnects, 1);
+        }
+    }
+
+    /// A Bluetooth microphone needs a few seconds to switch on.
+    #[test]
+    fn slow_start_is_not_silence() {
+        let devices = [device(L80, 16_000), device(CABLE, 48_000)];
+        let mut supervisor = Supervisor::fake(None, &devices);
+        supervisor.run_with(4_000, [false, true]);
+        supervisor.run(10_000);
+        assert_eq!(supervisor.attempts_ms(), [0]);
+
+        let mut supervisor = Supervisor::fake(None, &devices);
+        supervisor.run_with(6_000, [false, true]);
+        assert_eq!(supervisor.attempts_ms(), [0, 5_000]);
+    }
+
+    #[test]
+    fn waits_for_the_chosen_microphone() {
+        let devices = [
+            device(REALTEK, 48_000),
+            device(L80, 48_000),
+            device(CABLE, 48_000),
+        ];
+        let mut supervisor = Supervisor::fake(Some("l80"), &devices);
+        supervisor.run(1_000);
+        supervisor.lose(L80);
+        supervisor.run(60_000);
+        assert_eq!(supervisor.reason(), "there is no such microphone");
+
+        supervisor.backend.devices.push(device(L80, 48_000));
+        supervisor.run(2_000);
+        assert_eq!(supervisor.running(), Some((L80, 48_000)));
+    }
+
+    #[test]
+    fn missing_cable_is_not_fatal() {
+        let mut supervisor = Supervisor::fake(None, &[device(REALTEK, 48_000)]);
+        supervisor.run(5_000);
+        assert!(supervisor.reason().contains("vb-audio.com"));
+
+        supervisor.backend.devices.push(device(CABLE, 48_000));
+        supervisor.run(2_000);
+        assert_eq!(supervisor.running(), Some((REALTEK, 48_000)));
+        // It has never worked before, so this is not a reconnect.
+        assert_eq!(supervisor.reconnects, 0);
+    }
+
+    #[test]
+    fn panic_inside_open_is_a_failed_attempt() {
+        let devices = [device(REALTEK, 48_000), device(CABLE, 48_000)];
+        let mut supervisor = Supervisor::fake(None, &devices);
+        supervisor.backend.panics = true;
+        supervisor.run(3_000);
+        assert_eq!(supervisor.attempts_ms(), [0, 2_000]);
+        assert!(supervisor.reason().contains("crashed"));
+
+        supervisor.backend.panics = false;
+        supervisor.run(2_000);
+        assert_eq!(supervisor.running(), Some((REALTEK, 48_000)));
+    }
+
+    #[test]
+    fn several_microphones_and_a_virtual_default_ask_to_choose() {
+        let mut sonar = device("Sonar", 48_000);
+        sonar.driver = "SteelSeries Sonar Virtual Audio Device".into();
+        sonar.is_default = true;
+        let mics = [sonar, device(REALTEK, 48_000), device(L80, 48_000)];
+        let mut supervisor =
+            Supervisor::fake(None, &[&mics[..], &[device(CABLE, 48_000)]].concat());
+        supervisor.run(1_000);
+
+        assert!(supervisor.reason().contains("--mic"));
+        assert!(supervisor.reason().contains(L80));
+    }
+
+    #[test]
+    fn dropped_sound_is_counted_only_after_the_start() {
+        let setup = Setup {
+            mic: Format {
+                sample_rate: 48_000,
+                channels: 1,
+            },
+            cable_channels: 2,
+            target_ms: DEFAULT_TARGET_MS,
+        };
+        let stats = Arc::<Stats>::default();
+        for overruns in [1, 2] {
+            // The second time is a reconnect with the same counters.
+            let (mut writer, _ends, _reader) = connect(&setup, stats.clone());
+            let (sender, problems) = mpsc::channel();
+            let mut on_error = on_error(&stats, &sender, "microphone");
+
+            on_error(ErrorKind::Xrun.into());
+            assert_eq!(stats.overruns(), overruns - 1);
+            writer.write(&[0.0; 480]);
+            on_error(ErrorKind::Xrun.into());
+            assert_eq!(stats.overruns(), overruns);
+            assert!(problems.try_recv().is_err());
+
+            on_error(ErrorKind::DeviceNotAvailable.into());
+            assert!(problems.try_recv().unwrap().starts_with("microphone: "));
+        }
+    }
+
+    #[test]
+    fn formats_of_the_devices_reach_the_setup() {
+        let devices = [device(L80, 16_000), device(CABLE, 44_100)];
+        let options = EngineOptions {
+            mic: None,
+            target_ms: 25.0,
+        };
+        let choice = choose(&devices, &options).unwrap();
+
+        assert_eq!(choice.setup.mic.sample_rate, 16_000);
+        assert_eq!(choice.setup.target_ms, 25.0);
+        assert_eq!(choice.cable.name, CABLE);
     }
 }

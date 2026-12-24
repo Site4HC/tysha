@@ -114,14 +114,15 @@ fn describe_state(state: &State) -> String {
 
 fn describe_status(status: &Status) -> String {
     format!(
-        "rms={:.1} peak={:.1} dBFS waiting={:.1}ms drift={:+.0}ppm underruns={} overruns={}",
+        "rms={:.1} peak={:.1} dBFS waiting={:.1}ms drift={:+.0}ppm underruns={} overruns={} reconnects={}",
         status.level.rms_db,
         status.level.peak_db,
         status.waiting_ms,
         // The sound is used up as much faster as the clock of the microphone is fast.
         -status.correction_ppm,
         status.underruns,
-        status.overruns
+        status.overruns,
+        status.reconnects
     )
 }
 
@@ -390,10 +391,11 @@ mod tests {
             correction_ppm: -41.8,
             underruns: 1,
             overruns: 2,
+            reconnects: 3,
         };
         assert_eq!(
             describe_status(&status),
-            "rms=-32.1 peak=-18.4 dBFS waiting=19.8ms drift=+42ppm underruns=1 overruns=2"
+            "rms=-32.1 peak=-18.4 dBFS waiting=19.8ms drift=+42ppm underruns=1 overruns=2 reconnects=3"
         );
     }
 
