@@ -8,6 +8,7 @@ pub mod framer;
 pub mod meter;
 pub mod offline;
 pub mod pipeline;
+pub mod priority;
 pub mod wav;
 
 pub const SAMPLE_RATE: u32 = 48_000;

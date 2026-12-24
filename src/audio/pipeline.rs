@@ -6,7 +6,7 @@
 //! The callbacks only copy: no memory allocation, no locks, no logs.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use anyhow::Result;
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
@@ -56,6 +56,7 @@ pub struct Setup {
 pub struct Stats {
     mic_callbacks: AtomicU64,
     cable_callbacks: AtomicU64,
+    low_priority: AtomicBool,
     underruns: AtomicU64,
     overruns: AtomicU64,
     waiting_ms: AtomicF32,
@@ -82,6 +83,7 @@ impl Default for Stats {
         let stats = Self {
             mic_callbacks: AtomicU64::default(),
             cable_callbacks: AtomicU64::default(),
+            low_priority: AtomicBool::default(),
             underruns: AtomicU64::default(),
             overruns: AtomicU64::default(),
             waiting_ms: AtomicF32::default(),
@@ -108,6 +110,15 @@ impl Stats {
     /// How many times the microphone and the cable have called back.
     pub fn callbacks(&self) -> [u64; 2] {
         [&self.mic_callbacks, &self.cable_callbacks].map(|count| count.load(Relaxed))
+    }
+
+    /// Windows has refused to treat at least one thread as an audio thread.
+    pub fn low_priority(&self) -> bool {
+        self.low_priority.load(Relaxed)
+    }
+
+    pub(super) fn set_low_priority(&self, low_priority: bool) {
+        self.low_priority.store(low_priority, Relaxed);
     }
 
     /// Average over the last second.

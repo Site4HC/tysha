@@ -79,12 +79,17 @@ fn parse_run(args: &[&str]) -> Option<EngineOptions> {
 fn run(options: EngineOptions) {
     let engine = engine::Engine::start(options, Arc::new(|| Ok(Box::new(Passthrough))));
     let mut shown = None;
+    let mut warned = false;
     loop {
         thread::sleep(Duration::from_secs(1));
         let status = engine.status();
         if shown.as_ref() != Some(&status.state) {
             println!("{}", describe_state(&status.state));
             shown = Some(status.state.clone());
+        }
+        if status.low_priority && !warned {
+            println!("warning: Windows refused the audio priority, the sound may break");
+            warned = true;
         }
         if matches!(status.state, State::Running { .. }) {
             println!("{}", describe_status(&status));
@@ -392,6 +397,7 @@ mod tests {
             underruns: 1,
             overruns: 2,
             reconnects: 3,
+            low_priority: false,
         };
         assert_eq!(
             describe_status(&status),

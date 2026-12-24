@@ -1889,6 +1889,7 @@ dependencies = [
  "tract-hir",
  "tract-onnx",
  "tract-pulse",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

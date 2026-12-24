@@ -1,5 +1,6 @@
 //! Connects the microphone, the processing thread and the cable.
 
+use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -16,6 +17,7 @@ use super::denoiser::Denoiser;
 use super::devices::{self, DeviceInfo, Format, find_cable_input, pick_microphone};
 use super::meter::Level;
 use super::pipeline::{Pipeline, PipelineEnds, Setup, Stats, connect};
+use super::priority::AudioPriority;
 
 pub const DEFAULT_TARGET_MS: f64 = 20.0;
 
@@ -73,6 +75,8 @@ pub struct Status {
     pub underruns: u64,
     pub overruns: u64,
     pub reconnects: u64,
+    /// The sound works, but may break when the processor is busy.
+    pub low_priority: bool,
 }
 
 /// Works until it is dropped, whatever happens to the devices.
@@ -127,6 +131,7 @@ impl Engine {
             correction_ppm: self.stats.correction_ppm(),
             underruns: self.stats.underruns(),
             overruns: self.stats.overruns(),
+            low_priority: self.stats.low_priority(),
         }
     }
 }
@@ -163,19 +168,37 @@ impl Session {
             sample_rate: SAMPLE_RATE,
             channels: choice.setup.cable_channels,
         };
+        stats.set_low_priority(false);
         let (mut writer, ends, mut reader) = connect(&choice.setup, stats.clone());
         let (error_sender, problems) = mpsc::channel();
-        let worker = Worker::start(ends, new_denoiser.clone(), error_sender.clone())?;
+        let worker = Worker::start(
+            ends,
+            new_denoiser.clone(),
+            error_sender.clone(),
+            stats.clone(),
+        )?;
 
+        // The threads of the callbacks belong to cpal, so only the callbacks themselves can
+        // ask for the priority. They do it once, before their first sound.
+        let (mut mic_priority, mic_stats) = (None, stats.clone());
+        let (mut cable_priority, cable_stats) = (None, stats.clone());
         let mic_stream = open_device(choice.mic)?.build_input_stream(
             config(mic_format),
-            move |sound: &[f32], _: &_| writer.write(sound),
+            move |sound: &[f32], _: &_| {
+                mic_priority
+                    .get_or_insert_with(|| raise_priority(&mic_stats, AudioPriority::raise));
+                writer.write(sound);
+            },
             on_error(stats, &error_sender, "microphone"),
             None,
         )?;
         let cable_stream = open_device(choice.cable)?.build_output_stream(
             config(cable_format),
-            move |sound: &mut [f32], _: &_| reader.read(sound),
+            move |sound: &mut [f32], _: &_| {
+                cable_priority
+                    .get_or_insert_with(|| raise_priority(&cable_stats, AudioPriority::raise));
+                reader.read(sound);
+            },
             on_error(stats, &error_sender, "CABLE Input"),
             None,
         )?;
@@ -269,6 +292,18 @@ fn on_error(
     }
 }
 
+/// The sound goes on without the priority, but it may break when the processor is busy.
+fn raise_priority(
+    stats: &Stats,
+    raise: impl FnOnce() -> io::Result<AudioPriority>,
+) -> Option<AudioPriority> {
+    let priority = raise().ok();
+    if priority.is_none() {
+        stats.set_low_priority(true);
+    }
+    priority
+}
+
 /// The processing thread. Stops when dropped.
 struct Worker {
     stop: Arc<AtomicBool>,
@@ -281,6 +316,7 @@ impl Worker {
         ends: PipelineEnds,
         new_denoiser: DenoiserFactory,
         errors: Sender<String>,
+        stats: Arc<Stats>,
     ) -> Result<Self> {
         let stop = Arc::<AtomicBool>::default();
         let (ready_sender, ready) = mpsc::channel();
@@ -289,11 +325,13 @@ impl Worker {
             thread::Builder::new()
                 .name("tysha-audio".into())
                 .spawn(move || {
+                    let _report = ReportStop(errors.clone());
                     let pipeline = new_denoiser().and_then(|d| Pipeline::new(ends, d));
                     let mut pipeline = match pipeline {
                         Ok(pipeline) => pipeline,
                         Err(error) => return drop(ready_sender.send(Err(error))),
                     };
+                    let _priority = raise_priority(&stats, AudioPriority::raise);
                     let _ = ready_sender.send(Ok(()));
                     if let Err(error) = process(&mut pipeline, &stop) {
                         let _ = errors.send(format!("processing: {error:#}"));
@@ -308,6 +346,16 @@ impl Worker {
             .recv()
             .map_err(|_| anyhow!("the processing thread has crashed"))??;
         Ok(worker)
+    }
+}
+
+/// Tells that the processing thread is over, even after a panic. The callbacks go on
+/// without it, so nothing else would show that there is no sound any more.
+struct ReportStop(Sender<String>);
+
+impl Drop for ReportStop {
+    fn drop(&mut self) {
+        let _ = self.0.send("the processing thread has stopped".into());
     }
 }
 
@@ -464,7 +512,10 @@ impl<B: Backend> Supervisor<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::denoiser::Passthrough;
     use crate::audio::devices::Direction;
+    use crate::audio::framer::{FRAME_SIZE, Frame};
+    use crate::audio::pipeline::MicWriter;
 
     const REALTEK: &str = "Microphone Array (Realtek(R) Audio)";
     const L80: &str = "Microphone (L80PRO)";
@@ -760,6 +811,103 @@ mod tests {
             on_error(ErrorKind::DeviceNotAvailable.into());
             assert!(problems.try_recv().unwrap().starts_with("microphone: "));
         }
+    }
+
+    /// Works for a few frames and then crashes.
+    struct Crashing(u32);
+
+    impl Denoiser for Crashing {
+        fn latency(&self) -> usize {
+            0
+        }
+
+        fn process(&mut self, _: &Frame, _: &mut Frame) -> Result<()> {
+            assert!(self.0 > 0, "a crash inside the denoiser");
+            self.0 -= 1;
+            Ok(())
+        }
+    }
+
+    /// The processing thread is real, the devices are not: they keep calling back,
+    /// whatever happens to the thread.
+    struct ProcessingOnly {
+        opened: u32,
+        callbacks: u64,
+    }
+
+    impl Backend for ProcessingOnly {
+        type Session = (Worker, Receiver<String>, MicWriter);
+
+        fn open(&mut self) -> Result<Self::Session> {
+            self.opened += 1;
+            let setup = Setup {
+                mic: Format {
+                    sample_rate: 48_000,
+                    channels: 1,
+                },
+                cable_channels: 2,
+                target_ms: DEFAULT_TARGET_MS,
+            };
+            let (mut writer, ends, _) = connect(&setup, Arc::default());
+            let (sender, problems) = mpsc::channel();
+            let crashes = self.opened == 1;
+            let new_denoiser: DenoiserFactory = Arc::new(move || {
+                Ok(if crashes {
+                    Box::new(Crashing(3))
+                } else {
+                    Box::new(Passthrough)
+                })
+            });
+            let worker = Worker::start(ends, new_denoiser, sender, Arc::default())?;
+            writer.write(&[0.0; 10 * FRAME_SIZE]);
+            Ok((worker, problems, writer))
+        }
+
+        fn state(&self, _: &Self::Session) -> State {
+            State::Running {
+                mic: REALTEK.into(),
+                format: Format {
+                    sample_rate: 48_000,
+                    channels: 1,
+                },
+                instead_of: None,
+            }
+        }
+
+        fn problem(&self, (_, problems, _): &Self::Session) -> Option<String> {
+            problems.try_recv().ok()
+        }
+
+        fn callbacks(&self, _: &Self::Session) -> [u64; 2] {
+            [self.callbacks; 2]
+        }
+    }
+
+    #[test]
+    fn crash_of_the_processing_thread_reopens_the_session() {
+        let mut supervisor = Supervisor::new(ProcessingOnly {
+            opened: 0,
+            callbacks: 0,
+        });
+        for tick in 0..60 {
+            supervisor.tick(CHECK * tick);
+            supervisor.backend.callbacks += 10;
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(supervisor.reconnects, 1);
+        assert_eq!(supervisor.backend.opened, 2);
+        assert!(matches!(supervisor.state, State::Running { .. }));
+    }
+
+    #[test]
+    fn refused_priority_is_only_a_warning() {
+        let stats = Stats::default();
+        assert!(!stats.low_priority());
+
+        let refused = raise_priority(&stats, || Err(io::Error::other("refused")));
+        assert!(refused.is_none());
+        assert!(stats.low_priority());
     }
 
     #[test]
