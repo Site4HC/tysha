@@ -14,7 +14,7 @@ use cpal::{BufferSize, Device, ErrorKind, Stream, StreamConfig};
 
 use super::SAMPLE_RATE;
 use super::denoiser::Denoiser;
-use super::devices::{self, DeviceInfo, Format, find_cable_input, pick_microphone};
+use super::devices::{self, DeviceInfo, Direction, Format, find_cable_input, pick_microphone};
 use super::meter::Level;
 use super::pipeline::{Caller, PauseMeter, Pauses, Pipeline, PipelineEnds, Setup, Stats, connect};
 use super::priority::AudioPriority;
@@ -323,14 +323,17 @@ impl Session {
             },
             on_error(stats, &error_sender, "microphone"),
             None,
-        )?;
+        );
+        let mic_stream =
+            mic_stream.map_err(|error| explain_microphone(&choice.mic.name, &error.to_string()))?;
         let cable_stream = open_device(choice.cable)?.build_output_stream(
             stream_config(cable_format, options.cable_buffer),
             move |sound: &mut [f32], _: &_| {
                 cable_priority
                     .get_or_insert_with(|| raise_priority(&cable_stats, AudioPriority::raise));
-                cable_pauses.call(Instant::now());
-                reader.read(sound);
+                let now = Instant::now();
+                cable_pauses.call(now);
+                reader.read(sound, now);
             },
             on_error(stats, &error_sender, "CABLE Input"),
             None,
@@ -381,14 +384,28 @@ impl Choice<'_> {
     }
 }
 
+/// The same refusal in the two ways that Windows tells it.
+const ACCESS_DENIED: [&str; 2] = ["(os error 5)", "(os error -2147024891)"];
+
+/// Turns an error of Windows into something that a person can act on.
+fn explain_microphone(name: &str, error: &str) -> anyhow::Error {
+    // The text of the error is in the language of Windows, the number is not.
+    if ACCESS_DENIED.iter().any(|code| error.contains(code)) {
+        return anyhow!(
+            "Windows does not let programs use the microphone. Open Settings > Privacy & \
+             security > Microphone and turn on \"Microphone access\" and \"Let desktop apps \
+             access your microphone\". To get there quickly, press Win+R and enter \
+             ms-settings:privacy-microphone. Tysha will go on by itself. ({name}: {error})"
+        );
+    }
+    anyhow!("cannot open {name}: {error}")
+}
+
 pub(super) fn known_format(device: &DeviceInfo) -> Result<Format> {
     let format = device.format.as_ref();
-    format.copied().map_err(|error| {
-        anyhow!(
-            "cannot open {}: {error} (if Windows blocks microphones, allow them in \
-                 Settings > Privacy & security > Microphone)",
-            device.name
-        )
+    format.copied().map_err(|error| match device.direction {
+        Direction::Input => explain_microphone(&device.name, error),
+        Direction::Output => anyhow!("cannot open {}: {error}", device.name),
     })
 }
 
@@ -500,8 +517,9 @@ impl Drop for ReportStop {
 
 fn process(pipeline: &mut Pipeline, pauses: &mut PauseMeter, stop: &AtomicBool) -> Result<()> {
     while !stop.load(Relaxed) {
-        pauses.call(Instant::now());
-        while pipeline.step()? {}
+        let now = Instant::now();
+        pauses.call(now);
+        while pipeline.step(now)? {}
         thread::sleep(POLL);
     }
     Ok(())
@@ -679,7 +697,6 @@ impl<B: Backend> Supervisor<B> {
 mod tests {
     use super::*;
     use crate::audio::denoiser::Passthrough;
-    use crate::audio::devices::Direction;
     use crate::audio::framer::{FRAME_SIZE, Frame};
     use crate::audio::pipeline::MicWriter;
 
@@ -923,6 +940,25 @@ mod tests {
         supervisor.backend.devices[0] = device(REALTEK, 48_000);
         supervisor.run(3_000);
         assert_eq!(supervisor.running(), Some((REALTEK, 48_000)));
+    }
+
+    #[test]
+    fn denied_access_is_explained() {
+        for code in ["-2147024891", "5"] {
+            let error =
+                format!("Failed to initialize audio client: Access is denied. (os error {code})");
+            let text = explain_microphone(REALTEK, &error).to_string();
+            assert!(text.starts_with("Windows does not let programs use the microphone"));
+            assert!(text.contains("Let desktop apps access your microphone"));
+            assert!(text.contains("ms-settings:privacy-microphone"));
+        }
+
+        // Another problem must not send the person to the wrong place.
+        let text = explain_microphone(REALTEK, "the device is busy (os error 55)").to_string();
+        assert_eq!(
+            text,
+            format!("cannot open {REALTEK}: the device is busy (os error 55)")
+        );
     }
 
     /// Opening proves nothing: some devices open and then give no sound.

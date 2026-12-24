@@ -5,11 +5,12 @@
 pub const MAX_CORRECTION: f64 = 0.001;
 
 /// Sound comes in packets of 10 ms or more, so single readings jump. This evens them out.
-const SMOOTHING_MS: f64 = 1000.0;
-/// Correction for every ms of difference from the target.
-const PROPORTIONAL: f64 = 2e-4;
+const SMOOTHING_MS: f64 = 4000.0;
+/// Correction for every ms of difference from the target. Twice as much follows every
+/// late packet, half as much needs more than a minute to learn the drift.
+const PROPORTIONAL: f64 = 1e-4;
 /// Correction that every ms of difference adds each second. It learns the drift itself.
-const INTEGRAL: f64 = 1e-5;
+const INTEGRAL: f64 = 2.5e-6;
 
 pub struct DriftController {
     target_ms: f64,

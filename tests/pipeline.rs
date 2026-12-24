@@ -16,6 +16,16 @@ const MAX_PACKET_MS: usize = 30;
 const TONE_HZ: usize = 1000;
 const AMPLITUDE: f32 = 0.5;
 
+#[derive(Clone, Copy)]
+enum Skips {
+    Never,
+    EverySecond,
+    /// For as many seconds every second call, then for as many seconds none.
+    InTurns(i64),
+    /// One call out of so many.
+    Rarely(i64),
+}
+
 struct Simulation {
     stats: Arc<Stats>,
     writer: MicWriter,
@@ -38,6 +48,10 @@ struct Simulation {
     packets: u64,
     next_packet: i64,
     now: i64,
+    start: Instant,
+    /// Sometimes Windows does not ask for sound, and asks for twice as much 10 ms later.
+    skips: Skips,
+    skipped: bool,
     seed: u32,
     /// What the cable got, one channel.
     heard: Vec<f32>,
@@ -91,6 +105,9 @@ impl Simulation {
             packets: 0,
             next_packet: 0,
             now: 0,
+            start: Instant::now(),
+            skips: Skips::Never,
+            skipped: false,
             seed: 1,
             heard: Vec::new(),
             keep_heard: true,
@@ -125,21 +142,37 @@ impl Simulation {
     /// Moves the time in steps of 1 ms, like the processing thread that wakes up every ms.
     fn run(&mut self, duration: i64) {
         let end = self.now + duration;
-        let mut buffer = [0.0; 960];
+        let mut buffer = [0.0; 4 * 480];
         while self.now < end {
             self.now += MS;
+            let now = self.start + Duration::from_nanos(self.now as u64);
             while self.next_packet <= self.now {
                 self.deliver_packet();
             }
             if self.processing_on {
-                while self.pipeline.step().unwrap() {}
+                while self.pipeline.step(now).unwrap() {}
             }
             if self.now % (10 * MS) == 0 {
-                self.reader.read(&mut buffer);
+                if !self.skipped && self.skips_now() {
+                    self.skipped = true;
+                    continue;
+                }
+                let samples = if self.skipped { 4 * 480 } else { 2 * 480 };
+                self.skipped = false;
+                self.reader.read(&mut buffer[..samples], now);
                 if self.keep_heard {
-                    self.heard.extend(buffer.iter().step_by(2));
+                    self.heard.extend(buffer[..samples].iter().step_by(2));
                 }
             }
+        }
+    }
+
+    fn skips_now(&self) -> bool {
+        match self.skips {
+            Skips::Never => false,
+            Skips::EverySecond => true,
+            Skips::InTurns(seconds) => self.now / SECOND / seconds % 2 == 0,
+            Skips::Rarely(calls) => self.now / (10 * MS) % calls == 0,
         }
     }
 
@@ -268,8 +301,8 @@ fn send_constant(mic_frame: &[f32], cable_channels: u16) -> Vec<f32> {
     let mut heard = vec![9.0; 480 * usize::from(cable_channels)];
     for _ in 0..50 {
         writer.write(&packet);
-        while pipeline.step().unwrap() {}
-        reader.read(&mut heard);
+        while pipeline.step(Instant::now()).unwrap() {}
+        reader.read(&mut heard, Instant::now());
     }
     heard
 }
@@ -394,9 +427,9 @@ fn large_requests_of_the_cable_are_not_underruns() {
     let mut started = false;
     for _ in 0..100 {
         writer.write(&[0.1; 480]);
-        while pipeline.step().unwrap() {}
+        while pipeline.step(Instant::now()).unwrap() {}
         let mut request = vec![0.0; if started { 480 } else { 1056 }];
-        reader.read(&mut request);
+        reader.read(&mut request, Instant::now());
         started |= request.iter().any(|&s| s != 0.0);
     }
 
@@ -476,6 +509,49 @@ fn longest_pause_of_every_thread_is_kept() {
         (12.0, 0.0, 2.0)
     );
     assert_eq!(later.max(pauses).mic_ms, 25.0);
+}
+
+/// When Windows skips a call, it plays from its own buffer. No sound is lost or added, so
+/// there is nothing to correct.
+fn assert_steady_with_skips(skips: Skips) {
+    let mut simulation = Simulation::new(mono(48_000), 20.0);
+    simulation.skips = skips;
+    simulation.drift_ppm = 50.0;
+    simulation.run(60 * SECOND);
+    assert_eq!(simulation.glitches(), (0, 0));
+    let (mut furthest_ms, mut strongest_ppm) = (0f32, 0f32);
+    for _ in 60..180 {
+        let sound = simulation.run_and_listen(SECOND);
+        assert_no_clicks(&sound);
+        let stats = &simulation.stats;
+        furthest_ms = furthest_ms.max((stats.waiting_ms() - 20.0).abs());
+        strongest_ppm = strongest_ppm.max((stats.correction_ppm() + 50.0).abs());
+    }
+    println!("{furthest_ms} ms from the target, {strongest_ppm} ppm from the drift");
+    assert_eq!(simulation.glitches(), (0, 0));
+    assert!(furthest_ms <= 2.0, "{furthest_ms} ms from the target");
+    assert!(strongest_ppm <= 100.0, "{strongest_ppm} ppm from the drift");
+}
+
+#[test]
+fn skipped_calls_in_turns_do_not_disturb() {
+    assert_steady_with_skips(Skips::InTurns(3));
+}
+
+/// The longer a turn, the more time the correction has to follow a false alarm.
+#[test]
+fn long_turns_of_skipped_calls_do_not_disturb() {
+    assert_steady_with_skips(Skips::InTurns(15));
+}
+
+#[test]
+fn rare_skipped_calls_do_not_disturb() {
+    assert_steady_with_skips(Skips::Rarely(70));
+}
+
+#[test]
+fn constantly_skipped_calls_do_not_disturb() {
+    assert_steady_with_skips(Skips::EverySecond);
 }
 
 #[test]

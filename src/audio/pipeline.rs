@@ -47,6 +47,8 @@ const MAX_SAMPLE: f32 = 1000.0;
 const SETTLING_FRAMES: u32 = 20;
 
 const FRAME_MS: f64 = 10.0;
+/// The whole buffer of Windows. It cannot play longer without asking.
+const MAX_OVERDUE_MS: f64 = 22.0;
 /// `Stats` get new averages once a second.
 const FRAMES_PER_REPORT: u32 = 100;
 
@@ -238,6 +240,12 @@ impl PauseMeter {
     }
 }
 
+impl Link {
+    fn micros(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.created).as_micros() as u64
+    }
+}
+
 /// Lives in the callback of the microphone.
 pub struct MicWriter {
     ring: HeapProd<f32>,
@@ -252,9 +260,17 @@ pub struct CableReader {
     target: usize,
     /// `false` while the sound is being collected before the start or after an underrun.
     playing: bool,
-    /// How many times `CableReader` has started to play.
-    starts: Arc<AtomicUsize>,
+    link: Arc<Link>,
     stats: Arc<Stats>,
+}
+
+/// What `CableReader` tells `Pipeline`.
+struct Link {
+    /// How many times the cable has started to play.
+    starts: AtomicUsize,
+    /// When the cable last asked for sound, in microseconds after `created`.
+    last_read_us: AtomicU64,
+    created: Instant,
 }
 
 /// Everything that `Pipeline` needs. Unlike `Pipeline`, it can move between threads.
@@ -263,8 +279,7 @@ pub struct PipelineEnds {
     cable: HeapProd<f32>,
     mic_rate: u32,
     target_ms: f64,
-    /// How many times `CableReader` has started to play.
-    starts: Arc<AtomicUsize>,
+    link: Arc<Link>,
     stats: Arc<Stats>,
 }
 
@@ -272,7 +287,11 @@ pub fn connect(setup: &Setup, stats: Arc<Stats>) -> (MicWriter, PipelineEnds, Ca
     let mic_capacity = setup.mic.sample_rate as usize * BUFFER_MS / 1000;
     let (mic_in, mic_out) = HeapRb::new(mic_capacity).split();
     let (cable_in, cable_out) = HeapRb::new(BUFFER_MS * SAMPLES_PER_MS).split();
-    let starts = Arc::<AtomicUsize>::default();
+    let link = Arc::new(Link {
+        starts: AtomicUsize::default(),
+        last_read_us: AtomicU64::default(),
+        created: Instant::now(),
+    });
     let writer = MicWriter {
         ring: mic_in,
         channels: setup.mic.channels.into(),
@@ -283,7 +302,7 @@ pub fn connect(setup: &Setup, stats: Arc<Stats>) -> (MicWriter, PipelineEnds, Ca
         channels: setup.cable_channels.into(),
         target: (setup.target_ms * SAMPLES_PER_MS as f64) as usize,
         playing: false,
-        starts: starts.clone(),
+        link: link.clone(),
         stats: stats.clone(),
     };
     let ends = PipelineEnds {
@@ -291,7 +310,7 @@ pub fn connect(setup: &Setup, stats: Arc<Stats>) -> (MicWriter, PipelineEnds, Ca
         cable: cable_in,
         mic_rate: setup.mic.sample_rate,
         target_ms: setup.target_ms,
-        starts,
+        link,
         stats,
     };
     (writer, ends, reader)
@@ -319,7 +338,8 @@ impl MicWriter {
 
 impl CableReader {
     /// Fills all channels with the same sound, or with silence if there is none.
-    pub fn read(&mut self, interleaved: &mut [f32]) {
+    pub fn read(&mut self, interleaved: &mut [f32], now: Instant) {
+        self.link.last_read_us.store(self.link.micros(now), Relaxed);
         self.stats.cable_callbacks.fetch_add(1, Relaxed);
         let wanted = interleaved.len() / self.channels;
         // Enough for this read and the target after it.
@@ -347,7 +367,7 @@ impl CableReader {
             };
             self.ring.skip(rest - keep);
             self.playing = true;
-            self.starts.fetch_add(1, Relaxed);
+            self.link.starts.fetch_add(1, Relaxed);
         }
 
         // Mono first, then spread over the channels from the end.
@@ -436,11 +456,11 @@ impl Pipeline {
 
     /// Processes one frame. `false` if there is not enough sound yet.
     /// Call it regularly, about every ms: the drift correction relies on that.
-    pub fn step(&mut self) -> Result<bool> {
+    pub fn step(&mut self, now: Instant) -> Result<bool> {
         self.extra -= self.ends.mic.skip(self.extra);
         let needed = self.resampler.input_frames_next();
         if self.ends.mic.occupied_len() < needed {
-            let waiting_ms = self.waiting_ms();
+            let waiting_ms = self.waiting_ms(now);
             self.waiting.push(waiting_ms);
             self.waiting_for_report.push(waiting_ms);
             return Ok(false);
@@ -471,7 +491,7 @@ impl Pipeline {
     }
 
     fn control_waiting(&mut self, waiting_ms: f64) -> Result<()> {
-        let starts = self.ends.starts.load(Relaxed);
+        let starts = self.ends.link.starts.load(Relaxed);
         if starts != self.starts {
             // What was before has nothing to do with the clocks.
             self.starts = starts;
@@ -496,11 +516,23 @@ impl Pipeline {
         Ok(())
     }
 
-    /// All the sound that waits in both buffers.
-    fn waiting_ms(&self) -> f64 {
+    /// All the sound that waits in both buffers, as if the cable took it evenly.
+    ///
+    /// Sometimes Windows skips a call, plays from its own buffer, and later asks for twice
+    /// as much. Until then we have 10 ms too much and Windows has 10 ms too little. Nothing
+    /// is wrong with the clocks, so the part that is overdue does not count.
+    fn waiting_ms(&self, now: Instant) -> f64 {
+        let link = &self.ends.link;
+        let last_read_us = link.last_read_us.load(Relaxed);
+        let since_read_ms = link.micros(now).saturating_sub(last_read_us) as f64 / 1000.0;
+        // While the cable is not calling at all, there is nothing to even out.
+        let since_read_ms = since_read_ms.min(MAX_OVERDUE_MS);
+        // On average half of the usual pause has passed since the last call.
+        let overdue_ms = since_read_ms - FRAME_MS / 2.0;
+
         let mic = self.ends.mic.occupied_len() as f64 * 1000.0 / f64::from(self.ends.mic_rate);
         let cable = self.ends.cable.occupied_len() as f64 / SAMPLES_PER_MS as f64;
-        mic + cable
+        mic + cable - overdue_ms
     }
 
     fn report(&mut self) {
