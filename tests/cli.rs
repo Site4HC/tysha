@@ -33,7 +33,8 @@ fn assert_prints_usage(args: &[&str]) {
     let stderr = stderr(&output);
 
     assert_eq!(output.status.code(), Some(2), "{args:?}");
-    assert!(stderr.contains("Usage: tysha-cli denoise"), "{stderr}");
+    assert!(stderr.contains("Usage: tysha-cli devices"), "{stderr}");
+    assert!(stderr.contains("tysha-cli denoise"), "{stderr}");
     assert!(stderr.contains("tysha-cli bench"), "{stderr}");
 }
 
@@ -45,6 +46,19 @@ fn no_command_prints_usage() {
 #[test]
 fn unknown_command_prints_usage() {
     assert_prints_usage(&["foo"]);
+}
+
+/// The computers of the CI have no sound card, so an error is fine there, a crash is not.
+#[test]
+fn devices_does_not_crash() {
+    let output = tysha_cli(&["devices"]);
+    let stderr = stderr(&output);
+
+    match output.status.code() {
+        Some(0) => assert!(String::from_utf8_lossy(&output.stdout).contains("Microphones:")),
+        code => assert_eq!(code, Some(1), "{stderr}"),
+    }
+    assert!(!stderr.contains("panicked"), "{stderr}");
 }
 
 #[test]
@@ -66,6 +80,19 @@ fn bad_options_print_usage() {
         assert_prints_usage(&[&["denoise", VOICE, out], options].concat());
     }
     assert_prints_usage(&["denoise"]);
+    let bad_run_options: [&[&str]; 7] = [
+        &["--mic"],
+        &["--buffer-ms"],
+        &["--buffer-ms", "4"],
+        &["--buffer-ms", "101"],
+        &["--buffer-ms", "abc"],
+        &["--foo"],
+        &["l80"],
+    ];
+    for options in bad_run_options {
+        assert_prints_usage(&[&["run"], options].concat());
+    }
+    assert_prints_usage(&["latency"]);
     assert_prints_usage(&["denoise", VOICE]);
     assert!(!Path::new(out).exists());
 }

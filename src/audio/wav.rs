@@ -77,7 +77,7 @@ fn read(path: &Path) -> Result<Vec<f32>> {
     resample_to_48k(&mono, spec.sample_rate)
 }
 
-fn resample_to_48k(samples: &[f32], sample_rate: u32) -> Result<Vec<f32>> {
+pub(super) fn resample_to_48k(samples: &[f32], sample_rate: u32) -> Result<Vec<f32>> {
     let (from, to) = (sample_rate as usize, SAMPLE_RATE as usize);
     // rubato works in blocks of this many input samples. With an odd total it puts
     // the middle of its filter half a sample off, so the chunk has an even number of them.

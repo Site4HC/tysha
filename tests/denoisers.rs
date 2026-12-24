@@ -5,6 +5,7 @@ mod common;
 use common::fixture;
 use tysha::audio::denoiser::{DeepFilter, Denoiser, Passthrough, Rnnoise, WithStrength};
 use tysha::audio::framer::FRAME_SIZE;
+use tysha::audio::latency::find_delay;
 use tysha::audio::offline::denoise_all;
 
 const SECOND: usize = 48_000;
@@ -26,22 +27,11 @@ fn run(denoiser: &mut dyn Denoiser, input: &[f32]) -> Vec<f32> {
     output
 }
 
-/// How many samples `output` is behind `input`: the shift at which they look most alike.
+/// How many samples `output` is behind `input`.
 fn measured_lag(input: &[f32], output: &[f32]) -> usize {
-    const MAX_LAG: usize = 2_400;
-    let late = &output[SECOND..2 * SECOND];
-    let similarity = |lag: usize| {
-        let early = &input[SECOND - lag..2 * SECOND - lag];
-        let (mut dot, mut energy) = (0.0, 0.0);
-        for (a, b) in early.iter().zip(late) {
-            dot += a * b;
-            energy += a * a;
-        }
-        dot / f32::sqrt(energy)
-    };
-    // (similarity, lag), so that every similarity is computed only once
-    let best = (0..=MAX_LAG).map(|lag| (similarity(lag), lag));
-    best.max_by(|a, b| a.0.total_cmp(&b.0)).unwrap().1
+    const MAX_LAG: isize = 2_400;
+    let delay = find_delay(input, output, -MAX_LAG..=MAX_LAG).unwrap();
+    usize::try_from(delay.samples).unwrap_or_else(|_| panic!("early by {}", -delay.samples))
 }
 
 fn assert_real_latency(denoiser: &mut dyn Denoiser, expected: usize) {
@@ -142,8 +132,8 @@ fn denoise_all_removes_the_latency() {
 
         assert_eq!(output.len(), voice.len());
         // Neither late nor early.
-        assert!(measured_lag(voice, &output) <= LAG_TOLERANCE);
-        assert!(measured_lag(&output, voice) <= LAG_TOLERANCE);
+        let delay = find_delay(voice, &output, -2_400..=2_400).unwrap();
+        assert!(delay.samples.unsigned_abs() <= LAG_TOLERANCE, "{delay:?}");
     }
 }
 
