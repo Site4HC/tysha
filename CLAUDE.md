@@ -62,7 +62,8 @@ VB-Cable не вкладати в дистрибутив, лише посила�
 - Cargo.lock комітимо. cargo update без потреби не запускати.
 - У коді бібліотека зветься df: use df::tract::{DfParams, DfTract, RuntimeParams}.
 - Створення: DfTract::new(DfParams::default(), &RuntimeParams::default_with_ch(1)). Триває близько 0,4 с, тому один раз на старті потоку.
-- Обробка: process(noisy.view(), enh.view_mut()), масиви [1, 480]. Сила: set_atten_lim(дБ).
+- Обробка: process(noisy.view(), enh.view_mut()), масиви [1, 480]. Сила: WithStrength (ADR-0002), не set_atten_lim: з 0 він повертає звук без затримки.
+- Пороги: with_thresholds(-15., 35., 35.), як у програмах авторів (ADR-0002). Типові (-10, 30, 20) глушать слова разом із клацаннями клавіатури. З нашими порогами модель не пропускає нічого, тому кожен кадр коштує стільки ж, як у режимі worst.
 - DfTract не Send: створюй його всередині потоку обробки, а в потік передавай фабрику (замикання).
 - Модель відстає на 1440 семплів (30 мс), ще 10 мс іде на збір кадру. Разом 40 мс, прискорити це не можна.
 - Час обробки кадру 10 мс у Linux: у середньому 0,6-0,9 мс, p99 до 2,5 мс.
@@ -91,6 +92,8 @@ VB-Cable не вкладати в дистрибутив, лише посила�
     src/audio/pipeline.rs    потік обробки: ресемпл, кадри, denoise, рівні, bypass
     src/audio/denoiser.rs    trait Denoiser + DeepFilter, Rnnoise, Passthrough
     src/audio/framer.rs      нарізка на кадри по 480 і назад
+    src/audio/offline.rs     обробка цілого запису (для CLI й тестів)
+    src/audio/wav.rs         читання й запис WAV (для CLI й тестів)
     src/audio/meter.rs       RMS і пік у dBFS
     src/audio/drift.rs       корекція дрейфу
     src/ui/tray.rs, settings_window.rs, hotkey.rs
